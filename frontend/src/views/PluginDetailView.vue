@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, ref, computed, watch } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { api, errMsg, errStatus } from '../api'
-import type { Agent, Skill } from '../types'
+import type { Agent, McpServer, McpServerType, Skill } from '../types'
 import ErrorAlert from '../components/ErrorAlert.vue'
 import ErrorView from './ErrorView.vue'
 import { useAuthStore } from '../stores/auth'
@@ -70,7 +70,12 @@ const error = ref('')
 // loaded plugin stays on screen.
 const loadErrorCode = ref<number | null>(null)
 const copied = ref('')
-const activeTab = ref<'skills' | 'agents' | 'connect'>('skills')
+type PluginTab = 'skills' | 'agents' | 'mcp' | 'connect'
+// ?tab=mcp (used by the admin approval alert and the audit page) opens a tab.
+function tabFromQuery(tab: unknown): PluginTab {
+  return tab === 'agents' || tab === 'mcp' || tab === 'connect' ? tab : 'skills'
+}
+const activeTab = ref<PluginTab>(tabFromQuery(route.query.tab))
 // In enterprise mode the manual install command is tucked behind expert mode,
 // since plugins are normally enabled fleet-wide via managed settings.
 const expertMode = ref(false)
@@ -279,6 +284,124 @@ async function unlockAgent(name: string) {
   }
 }
 
+// ─── MCP servers ────────────────────────────────────────────────────
+// Remote MCP servers shipped in the plugin's .mcp.json. One inline form serves
+// both add and edit: mcpEditing is null (closed), '' (adding) or the name of
+// the server being edited.
+const sortedMcpServers = computed(() =>
+  [...(plugin.value?.mcpServers ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+)
+const mcpEditing = ref<string | null>(null)
+const mcpSaving = ref(false)
+const mcpError = ref('')
+const mcpForm = ref<{ name: string; type: McpServerType; url: string; description: string }>({
+  name: '', type: 'http', url: '', description: '',
+})
+
+function startAddMcpServer() {
+  mcpForm.value = { name: '', type: 'http', url: '', description: '' }
+  mcpError.value = ''
+  mcpEditing.value = ''
+}
+
+function startEditMcpServer(s: McpServer) {
+  mcpForm.value = { name: s.name, type: s.type, url: s.url, description: s.description }
+  mcpError.value = ''
+  mcpEditing.value = s.name
+}
+
+// Admin edit form only: true when saving would keep a type or url that no
+// admin has approved yet. The server then stays pending (same rule as the
+// backend's updateMCPServerRow), so the admin must use approve instead.
+const mcpEditKeepsPending = computed(() => {
+  if (!isAdmin.value || !mcpEditing.value) return false
+  const s = plugin.value?.mcpServers?.find((x) => x.name === mcpEditing.value)
+  if (!s || s.status !== 'pending') return false
+  const f = mcpForm.value
+  const keepsType = f.type === s.type && s.approvedType !== s.type
+  const keepsUrl = f.url.trim() === s.url && s.approvedUrl !== s.url
+  return keepsType || keepsUrl
+})
+
+function cancelMcpEdit() {
+  mcpEditing.value = null
+  mcpError.value = ''
+}
+
+// Same rule as the server: owner, admin, or the server's creator.
+function canDeleteMcpServer(s: McpServer): boolean {
+  return isOwner.value || isAdmin.value || (!!auth.user && s.createdBy === auth.user.id)
+}
+
+async function saveMcpServer() {
+  if (!plugin.value || mcpEditing.value === null) return
+  mcpError.value = ''
+  mcpSaving.value = true
+  const f = mcpForm.value
+  try {
+    if (mcpEditing.value === '') {
+      await api.createMcpServer(plugin.value.name, {
+        name: f.name, type: f.type, url: f.url, description: f.description,
+      })
+    } else {
+      await api.updateMcpServer(plugin.value.name, mcpEditing.value, {
+        type: f.type, url: f.url, description: f.description,
+      })
+    }
+    mcpEditing.value = null
+    await pluginStore.loadPlugin(plugin.value.name)
+  } catch (e: unknown) {
+    mcpError.value = errMsg(e)
+  } finally {
+    mcpSaving.value = false
+  }
+}
+
+// The published (approved) URL differs from the saved one: a change waits.
+function mcpChangePending(s: McpServer): boolean {
+  return s.status === 'pending' && !!s.approvedUrl
+}
+
+// Admin-only. Approval publishes the URL to everyone who installs the plugin,
+// so the dialog shows exactly what gets published, and the request names it
+// so the server refuses if it changed in the meantime.
+async function approveMcpServer(s: McpServer) {
+  if (!plugin.value) return
+  const before = s.approvedUrl ? `\n\nCurrently published: ${s.approvedType} ${s.approvedUrl}` : ''
+  const ok = await confirm({
+    title: `Approve MCP server "${s.name}"`,
+    message: `Publish ${s.type} ${s.url} in this plugin's .mcp.json?${before}\n\nThe server's tool descriptions reach the Claude of every user who installs the plugin. Only approve a server you trust.`,
+    confirmLabel: 'Approve and publish',
+  })
+  if (!ok) return
+  try {
+    await api.approveMcpServer(plugin.value.name, s.name, { type: s.type, url: s.url })
+    await pluginStore.loadPlugin(plugin.value.name)
+  } catch (e: unknown) {
+    error.value = errMsg(e)
+    // A 409 means it changed under us: show the current state.
+    try { await pluginStore.loadPlugin(plugin.value.name) } catch {}
+  }
+}
+
+async function deleteMcpServer(name: string) {
+  if (!plugin.value) return
+  const ok = await confirm({
+    title: `Delete MCP server "${name}"`,
+    message: 'This removes the server from the plugin\'s .mcp.json, so Claude Code stops configuring it on the next plugin update. There is no undo.',
+    confirmLabel: 'Delete server',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteMcpServer(plugin.value.name, name)
+    if (mcpEditing.value === name) mcpEditing.value = null
+    await pluginStore.loadPlugin(plugin.value.name)
+  } catch (e: unknown) {
+    error.value = errMsg(e)
+  }
+}
+
 function startEdit() {
   if (!plugin.value) return
   editForm.value = {
@@ -338,6 +461,11 @@ onMounted(() => {
 // from /plugins/a to /plugins/b), so onMounted won't fire again — reload
 // explicitly when the route param changes to avoid showing the prior plugin.
 watch(() => route.params.name, load)
+// The component is reused, so a ?tab= link followed while the view is open
+// (same or other plugin) must switch the tab too.
+watch(() => route.query.tab, (tab) => {
+  if (tab !== undefined) activeTab.value = tabFromQuery(tab)
+})
 </script>
 
 <template>
@@ -400,6 +528,17 @@ watch(() => route.params.name, load)
       >
         agents
         <span class="pd-tab__count">[{{ plugin.agents?.length ?? 0 }}]</span>
+      </button>
+      <button
+        type="button"
+        class="pd-tab"
+        role="tab"
+        :class="{ 'pd-tab--active': activeTab === 'mcp' }"
+        :aria-selected="activeTab === 'mcp'"
+        @click="activeTab = 'mcp'"
+      >
+        mcp servers
+        <span class="pd-tab__count">[{{ plugin.mcpServers?.length ?? 0 }}]</span>
       </button>
       <button
         type="button"
@@ -634,6 +773,158 @@ watch(() => route.params.name, load)
                 class="pd-btn pd-btn--unlock"
                 @click="unlockAgent(ag.name)"
               >unlock</button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- MCP SERVERS tab -->
+    <section v-show="activeTab === 'mcp'" role="tabpanel">
+      <div class="pd-toolbar">
+        <span class="pd-toolbar__count" v-if="sortedMcpServers.length">
+          {{ sortedMcpServers.length }} server{{ sortedMcpServers.length === 1 ? '' : 's' }}
+        </span>
+        <span class="spacer"></span>
+        <button
+          v-if="isAuthed && mcpEditing === null"
+          type="button"
+          class="pd-btn pd-btn--primary"
+          @click="startAddMcpServer"
+        >+ new mcp server</button>
+      </div>
+
+      <form
+        v-if="mcpEditing !== null"
+        class="pd-form pd-block"
+        aria-label="mcp server form"
+        @submit.prevent="saveMcpServer"
+      >
+        <header class="pd-block__head">
+          <span class="pd-block__title">{{ mcpEditing === '' ? 'new mcp server' : `edit ${mcpEditing}` }}</span>
+        </header>
+        <div class="pd-field-row">
+          <div class="pd-field">
+            <label class="pd-field__label" for="mcp-name">name</label>
+            <input
+              id="mcp-name"
+              v-model="mcpForm.name"
+              class="pd-field__input"
+              :disabled="mcpEditing !== ''"
+              placeholder="example-server"
+              required
+            />
+            <p class="pd-field__hint">lowercase, [a-z0-9-]; permanent</p>
+          </div>
+          <div class="pd-field pd-field--narrow">
+            <label class="pd-field__label" for="mcp-type">type</label>
+            <select id="mcp-type" v-model="mcpForm.type" class="pd-field__input">
+              <option value="http">http</option>
+              <option value="sse">sse</option>
+            </select>
+          </div>
+        </div>
+        <div class="pd-field">
+          <label class="pd-field__label" for="mcp-url">url</label>
+          <input
+            id="mcp-url"
+            v-model="mcpForm.url"
+            type="url"
+            class="pd-field__input"
+            placeholder="https://example.com/api/mcp"
+            required
+          />
+          <p class="pd-field__hint">https only (http just for localhost); no credentials, query or fragment — users sign in via /mcp</p>
+          <p v-if="!isAdmin" class="pd-field__hint">a new server or a changed type/url is published only after an admin approves it</p>
+          <p v-else-if="mcpEditKeepsPending" class="pd-field__hint">this keeps a type/url that is not approved yet: saving does not publish it — use approve in the list</p>
+        </div>
+        <div class="pd-field">
+          <label class="pd-field__label" for="mcp-description">description</label>
+          <input
+            id="mcp-description"
+            v-model="mcpForm.description"
+            class="pd-field__input"
+            placeholder="optional — shown here only"
+          />
+        </div>
+
+        <ErrorAlert :message="mcpError" />
+
+        <div class="pd-form__actions">
+          <button type="button" class="pd-btn" :disabled="mcpSaving" @click="cancelMcpEdit">cancel</button>
+          <button type="submit" class="pd-btn pd-btn--primary" :disabled="mcpSaving">
+            {{ mcpSaving ? 'saving…' : 'save' }}
+          </button>
+        </div>
+      </form>
+
+      <div v-if="sortedMcpServers.length === 0" class="pd-empty">
+        <p class="pd-empty__line">
+          <span class="pd-empty__prompt">$</span>
+          no mcp servers yet
+        </p>
+        <p class="pd-empty__hint">
+          a remote mcp server listed here is published in the plugin's <code>.mcp.json</code>
+          once an admin approves it, so installing the plugin configures it in claude code.
+        </p>
+      </div>
+
+      <table v-else class="pd-table">
+        <thead>
+          <tr>
+            <th>name</th>
+            <th>type</th>
+            <th>url</th>
+            <th>updated</th>
+            <th v-if="isAuthed"></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="s in sortedMcpServers" :key="s.id">
+            <td class="pd-table__name">
+              {{ s.name }}
+              <span
+                v-if="s.status === 'pending'"
+                class="pd-pending"
+                :title="mcpChangePending(s)
+                  ? 'this change is not published yet: .mcp.json keeps the approved url until an admin approves the change'
+                  : 'not published yet: the server reaches .mcp.json only after an admin approves it'"
+              >⏳ pending approval</span>
+              <span v-if="s.description" class="pd-agent-type">{{ s.description }}</span>
+            </td>
+            <td class="pd-table__when">{{ s.type }}</td>
+            <td class="pd-table__desc">
+              <template v-if="mcpChangePending(s)">
+                <span class="pd-mcp-url"><span class="pd-mcp-url__label">published</span> <code>{{ s.approvedType }} {{ s.approvedUrl }}</code></span>
+                <span class="pd-mcp-url"><span class="pd-mcp-url__label">pending</span> <code>{{ s.type }} {{ s.url }}</code></span>
+              </template>
+              <code v-else>{{ s.url }}</code>
+            </td>
+            <td class="pd-table__when">
+              <span class="pd-table__when-date">{{ fmtDate(s.updatedAt) }}</span>
+              <span class="pd-table__when-time">{{ fmtTime(s.updatedAt) }}</span>
+            </td>
+            <td v-if="isAuthed" class="pd-table__act">
+              <button
+                v-if="isAdmin && s.status === 'pending'"
+                type="button"
+                class="pd-btn pd-btn--primary"
+                :aria-label="`approve ${s.name}`"
+                @click="approveMcpServer(s)"
+              >approve</button>
+              <button
+                type="button"
+                class="pd-btn"
+                :aria-label="`edit ${s.name}`"
+                @click="startEditMcpServer(s)"
+              >edit</button>
+              <button
+                v-if="canDeleteMcpServer(s)"
+                type="button"
+                class="pd-btn pd-btn--danger"
+                :aria-label="`delete ${s.name}`"
+                @click="deleteMcpServer(s.name)"
+              >delete</button>
             </td>
           </tr>
         </tbody>
@@ -1130,6 +1421,15 @@ watch(() => route.params.name, load)
   border-color: rgb(var(--rust-rgb) / 0.5);
   background: rgb(var(--rust-rgb) / 0.06);
 }
+.pd-mcp-url { display: block; }
+.pd-mcp-url + .pd-mcp-url { margin-top: 4px; }
+.pd-mcp-url__label {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
 .pd-row--locked { background: rgb(var(--rust-rgb) / 0.03); }
 .pd-row--locked .pd-table__desc { color: var(--muted); }
 .pd-th--admin { text-align: right; white-space: nowrap; }
@@ -1387,6 +1687,7 @@ watch(() => route.params.name, load)
   color: var(--muted);
   letter-spacing: 0.02em;
 }
+.pd-field--narrow { flex: 0 0 120px; }
 .pd-field-row {
   display: flex;
   gap: 14px;

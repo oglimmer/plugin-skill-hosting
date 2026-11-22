@@ -187,6 +187,12 @@ func (a *App) handleGetPlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Agents = agents
+	mcpServers, err := a.loadMCPServersForPlugin(r.Context(), p.ID)
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	p.MCPServers = mcpServers
 	writeJSON(w, http.StatusOK, p)
 }
 
@@ -300,6 +306,12 @@ func (a *App) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated.Agents = agents
+	mcpServers, err := a.loadMCPServersForPlugin(r.Context(), updated.ID)
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	updated.MCPServers = mcpServers
 	metrics.PluginMutationsTotal.WithLabelValues("update", "success").Inc()
 	writeJSON(w, http.StatusOK, updated)
 }

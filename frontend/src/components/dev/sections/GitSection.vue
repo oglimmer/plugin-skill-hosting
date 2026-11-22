@@ -17,9 +17,10 @@ const { exampleToken, hostNoScheme } = useApiExamples()
     <pre>git clone https://_:{{ exampleToken }}@{{ hostNoScheme }}/git/my-plugin.git</pre>
 
     <h3>Repository layout</h3>
-    <p>On every skill or agent change the server rewrites the working tree to:</p>
+    <p>On every skill, agent or MCP server change the server rewrites the working tree to:</p>
 <pre>my-plugin/
 ├── plugin.json                # name, version, author, license, ...
+├── .mcp.json                  # only when the plugin has MCP servers (remote http/sse)
 ├── skills/
 │   └── &lt;skill-name&gt;/
 │       ├── SKILL.md            # YAML frontmatter (name, description) + body

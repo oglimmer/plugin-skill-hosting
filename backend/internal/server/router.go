@@ -183,6 +183,15 @@ func NewRouter(app *App) http.Handler {
 				r.Get("/plugins/{name}/agents/{agent}", app.handleGetAgent)
 				r.Put("/plugins/{name}/agents/{agent}", app.handleUpdateAgent)
 				r.Delete("/plugins/{name}/agents/{agent}", app.handleDeleteAgent)
+				r.Get("/plugins/{name}/mcp-servers", app.handleListMCPServers)
+				r.Post("/plugins/{name}/mcp-servers", app.handleCreateMCPServer)
+				r.Get("/plugins/{name}/mcp-servers/{server}", app.handleGetMCPServer)
+				r.Put("/plugins/{name}/mcp-servers/{server}", app.handleUpdateMCPServer)
+				r.Delete("/plugins/{name}/mcp-servers/{server}", app.handleDeleteMCPServer)
+				// Approving an MCP server publishes its URL to every installer:
+				// a human admin act, deliberately not offered as an MCP tool.
+				r.With(app.requireAdminMiddleware).
+					Post("/plugins/{name}/mcp-servers/{server}/approve", app.handleApproveMCPServer)
 				// Lock / unlock are admin-only, same as for skills.
 				r.With(app.requireAdminMiddleware).
 					Post("/plugins/{name}/agents/{agent}/lock", app.handleLockAgent)

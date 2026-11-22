@@ -312,7 +312,7 @@ func (a *App) publishNote() string {
 
 // AuditPendingItem is one saved-but-unpublished change, for the admin audit view.
 type AuditPendingItem struct {
-	Kind       string    `json:"kind"` // "skill" or "agent"
+	Kind       string    `json:"kind"` // "skill", "agent" or "mcp-server"
 	PluginName string    `json:"pluginName"`
 	Name       string    `json:"name"`
 	Since      time.Time `json:"since"`
@@ -320,7 +320,10 @@ type AuditPendingItem struct {
 	Error string `json:"error,omitempty"`
 }
 
-// listAuditPending returns every change waiting on the audit gate, oldest first.
+// listAuditPending returns every change waiting on the audit gate, oldest
+// first. MCP servers waiting for admin approval are listed too (kind
+// "mcp-server"): they are not audited, but the admin view is where admins look
+// for unpublished changes. Their Since is the last edit.
 func (a *App) listAuditPending(ctx context.Context) ([]AuditPendingItem, error) {
 	rows, err := a.DB.QueryContext(ctx, `
 		SELECT 'skill', p.name, s.name, s.audit_pending_at, s.audit_pending_error
@@ -330,6 +333,11 @@ func (a *App) listAuditPending(ctx context.Context) ([]AuditPendingItem, error) 
 		SELECT 'agent', p.name, g.name, g.audit_pending_at, g.audit_pending_error
 		FROM agents g JOIN plugins p ON p.id = g.plugin_id
 		WHERE g.audit_pending_token IS NOT NULL AND p.deleted_at IS NULL
+		UNION ALL
+		SELECT 'mcp-server', p.name, m.name, m.updated_at, ''
+		FROM mcp_servers m JOIN plugins p ON p.id = m.plugin_id
+		WHERE p.deleted_at IS NULL
+		  AND (m.approved_url IS NULL OR m.approved_url <> m.url OR m.approved_type <> m.type)
 		ORDER BY 4
 	`)
 	if err != nil {

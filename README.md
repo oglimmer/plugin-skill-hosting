@@ -23,6 +23,7 @@ When a Claude Code user adds a marketplace, two things happen:
    - `skills/<skill-name>/SKILL.md` — one file per skill, with YAML frontmatter
    - `skills/<skill-name>/{scripts,references,assets}/…` — optional supporting files for multi-file skills
    - `agents/<agent-name>.md` — one file per plugin agent (subagent); Claude Code exposes it as the agent type `<plugin>:<agent-name>`
+   - `.mcp.json` — the plugin's remote MCP servers (only when it has any); Claude Code configures them when the plugin is installed
    - `README.md`
 
 The backend keeps Postgres as the source of truth. Whenever you create, edit, or delete a plugin/skill via the API (or via MCP), it **materialises** the plugin into a working tree (seeded from the existing bare history when present), commits, and fast-forward pushes to a bare repo on disk under `/data/repos/<plugin>.git`. That bare repo is served via git smart HTTP using [`gitkit`](https://github.com/sosedoff/gitkit), which wraps `git http-backend`.
@@ -150,7 +151,7 @@ Tools exposed:
 | Tool | Mode | Purpose |
 | --- | --- | --- |
 | `list_plugins` | read | List all active plugins |
-| `get_plugin` | read | Plugin metadata + skill list + agent list |
+| `get_plugin` | read | Plugin metadata + skill list + agent list + MCP servers (name, type, url) |
 | `get_skill` | read | A skill's description, SKILL.md body, and file list |
 | `list_skill_files` | read | Paths + sizes of supporting files |
 | `get_skill_file` | read | One file's content; binary returned as base64 |
@@ -160,6 +161,9 @@ Tools exposed:
 | `get_agent` | read | A plugin agent's description, system prompt, model, tools, and further frontmatter |
 | `create_agent` | write | Add a new agent (subagent) to a plugin, published as `agents/<name>.md` |
 | `update_agent` | write | Replace an agent's description and system prompt; optionally its model, tools, and further frontmatter |
+| `create_mcp_server` | write | Add a remote MCP server (http/sse, https URL) to a plugin; published in `.mcp.json` only after an admin approves it in the web UI (also when an admin calls the tool) |
+| `update_mcp_server` | write | Replace an MCP server's url; optionally its type and description. A type/url change waits for admin approval (also when an admin calls the tool) |
+| `delete_mcp_server` | write | Remove an MCP server permanently (plugin owner, admin, or its creator) |
 | `get_marketplace_url` | read | The caller's personal marketplace URL and the `claude plugin marketplace add` command for it |
 
 The server also exposes one prompt, `setup_marketplace`, which asks the client to call `get_marketplace_url` and run the command.
@@ -469,6 +473,11 @@ Token-gated (Bearer JWT or API token; HTTP Basic with token as password is also 
 - `PUT /api/plugins/:name/agents/:agent` `{description, body, model?, tools?, extraFrontmatter?}` — update an agent (omitted optional fields keep their value)
 - `DELETE /api/plugins/:name/agents/:agent` — delete an agent permanently (plugin owner, admin, or the agent's creator; admin only while locked)
 - `POST` / `DELETE /api/plugins/:name/agents/:agent/lock` — lock / unlock an agent (admin only), same behavior as the skill lock
+- `GET /api/plugins/:name/mcp-servers`, `GET /api/plugins/:name/mcp-servers/:server` — list / read the plugin's remote MCP servers
+- `POST /api/plugins/:name/mcp-servers` `{name, type?, url, description?}` — add an MCP server (`type` `http` (default) or `sse`); published in `.mcp.json` at once when an admin adds it, otherwise after admin approval
+- `PUT /api/plugins/:name/mcp-servers/:server` `{url, type?, description?}` — update an MCP server (omitted optional fields keep their value)
+- `DELETE /api/plugins/:name/mcp-servers/:server` — delete an MCP server permanently (plugin owner, admin, or the server's creator)
+- `POST /api/plugins/:name/mcp-servers/:server/approve` `{type, url}` — publish the server's current type/url in `.mcp.json` (admin only); `409` if the server changed since the admin loaded it or nothing is pending. Non-admin creates and type/url edits stay `pending` until then
 - `GET /api/plugins/:name/deleted-skills` — list soft-deleted skills for the restore UI
 - `POST /api/plugins/:name/skills/:skill/restore` — un-soft-delete
 - `GET /api/plugins/:name/skills/:skill/versions` — full edit history (newest first)
@@ -526,6 +535,36 @@ description: One-line summary Claude uses to decide when to apply this skill
 …body markdown…
 ```
 
+### MCP servers
+
+A plugin can also ship **remote MCP servers**. All of them are rendered into one `.mcp.json` at the plugin root, so installing the plugin configures the servers in Claude Code. Users who must sign in to a server do so with OAuth through `/mcp` in Claude Code:
+
+```json
+{
+  "mcpServers": {
+    "example-server": {
+      "type": "http",
+      "url": "https://mcp.example.com/api/mcp"
+    }
+  }
+}
+```
+
+Only remote servers are supported: `type` is `http` or `sse`, and `url` must be an absolute `https://` URL (plain `http://` only for `localhost` / `127.0.0.1` / `::1`, and never with credentials, a query string or a fragment in it). There are no stdio servers, because they would run a command on the machine of every user who installs the plugin, and no `headers` or `env`, because the file is published to git and must not hold secrets. The file is written only when the plugin has at least one server, with servers sorted by name; deleting the last server removes it. An optional description per server is shown in the web UI only.
+
+**Admin approval.** A URL can point at a server whose tool descriptions prompt-inject the Claude of every user who installs the plugin, and scanning a bare URL tells you nothing about that. So `.mcp.json` is rendered only from each server's **approved** type and url, which only an admin sets:
+
+- A server created by a non-admin is saved as **pending** and left out of `.mcp.json` until an admin approves it.
+- When a non-admin changes the type or url of an approved server, it becomes pending again and `.mcp.json` keeps the last approved values until an admin approves the change. Changing it back to the approved values ends the pending state. Description-only edits need no approval.
+- A server an admin creates in the web UI or REST API, or a type/url an admin sets there, is approved at once. An admin edit that keeps any type or url not approved yet does not approve it, for example a description edit, or a type change that keeps someone else's pending url: use the approve action. Each field is checked on its own.
+- Writes through the MCP tools are never approved at once, also not for an admin: the calling Claude may follow injected instructions, so approval stays a human act in the web UI.
+- Admins approve on the plugin page ("approve" on the "mcp servers" tab) or with `POST /api/plugins/{name}/mcp-servers/{server}/approve` `{type, url}`. The body names the values the admin reviewed; if the server changed since, the request fails with `409`. There is deliberately **no MCP tool** for approving. To reject, delete the server or let its editor revert the change.
+- Pending servers are listed in the "Waiting to publish" section of the admin audit page, and when SMTP and `AUDIT_ALERT_EMAILS` are configured the alert recipients get an email for each new pending type/url (otherwise it is only logged).
+
+The plugin version is bumped only when `.mcp.json` actually changes: publishing or withdrawing a server bumps the major, changing a published type/url the minor. A pending edit or a description edit bumps nothing.
+
+MCP servers are managed on the plugin page ("mcp servers" tab), through `/api/plugins/{name}/mcp-servers`, and through the MCP tools `create_mcp_server` / `update_mcp_server` / `delete_mcp_server` (`get_plugin` lists them with their `status`). Like agents, servers have no version history: a delete is permanent and is allowed for the plugin owner, an admin, or the server's creator.
+
 ## Importing an existing plugin
 
 A small Go CLI at [`backend/cmd/import-plugin`](backend/cmd/import-plugin) uploads an on-disk plugin directory into a running marketplace via the REST API. It accepts any directory that follows the layout above — including the output of `git clone` against another instance — so it works for one-off migrations between servers or for seeding a fresh marketplace from a local checkout.
@@ -554,8 +593,8 @@ The tool is intentionally not idempotent: if a plugin with the same name already
 - A SaaS product with clear tenant separation — it is a single-tenant sharing platform for one organization, with no isolation between users
 - User/Password has no email verification, password reset as it's only for dev testing
 - No SKILL.md frontmatter beyond `name` and `description` (no `allowed-tools`, `arguments`, etc.)
-- A plugin may contain skills and agents only — no commands, hooks, or bundled MCP servers as plugin contents. (This service *exposes* its own MCP server at `/mcp` so clients can edit skills and agents, but the plugins it hosts can still only ship those two.)
-- The `import-plugin` CLI imports skills only; an `agents/` folder in the source plugin is not imported.
+- A plugin may contain skills, agents and remote MCP servers only — no commands, hooks, or local (stdio) MCP servers as plugin contents. (This service also *exposes* its own MCP server at `/mcp` so clients can edit plugins; that is separate from the MCP servers a plugin ships.)
+- The `import-plugin` CLI imports skills only; an `agents/` folder or `.mcp.json` in the source plugin is not imported.
 
 Each of these is straightforward to add later — the data model and API leave room.
 

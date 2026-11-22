@@ -1,4 +1,4 @@
-import type { Agent, AuthConfig, Plugin, Skill, User } from '../types'
+import type { Agent, AuthConfig, McpServer, Plugin, Skill, User } from '../types'
 
 // Minimal valid fixtures with sensible defaults; pass overrides for the fields
 // a given test cares about. Keeping these here means a shape change in types.ts
@@ -62,6 +62,23 @@ export function makeAgent(name = 'an-agent', overrides: Partial<Agent> = {}): Ag
     createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z',
     locked: false,
+    ...overrides,
+  }
+}
+
+export function makeMcpServer(name = 'a-server', overrides: Partial<McpServer> = {}): McpServer {
+  return {
+    id: `m-${name}`,
+    pluginId: 'p-demo',
+    name,
+    type: 'http',
+    url: `https://${name}.example.com/mcp`,
+    description: '',
+    status: 'approved',
+    approvedType: 'http',
+    approvedUrl: `https://${name}.example.com/mcp`,
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
     ...overrides,
   }
 }

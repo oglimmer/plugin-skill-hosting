@@ -86,6 +86,14 @@ var (
 		[]string{"action", "result"},
 	)
 
+	MCPServerMutationsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "psh_mcp_server_mutations_total",
+			Help: "Plugin MCP-server mutation count by action (create|update|approve|delete) and result.",
+		},
+		[]string{"action", "result"},
+	)
+
 	GitMaterializeDuration = prometheus.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "psh_git_materialize_duration_seconds",
@@ -214,6 +222,7 @@ func init() {
 		SkillMutationsTotal,
 		SkillFileMutationsTotal,
 		AgentMutationsTotal,
+		MCPServerMutationsTotal,
 		GitMaterializeDuration,
 		GitMaterializeTotal,
 		ClaudeValidationDuration,

@@ -42,6 +42,49 @@ export interface Plugin {
   deletedByName?: string
   skills?: Skill[]
   agents?: Agent[]
+  mcpServers?: McpServer[]
+}
+
+// McpServer is a remote MCP server a plugin ships. All of a plugin's servers
+// are published together as .mcp.json at the plugin root, so installing the
+// plugin configures them in Claude Code. Only remote servers exist: `type` is
+// 'http' or 'sse' and `url` is https (http only for localhost). `description`
+// is shown here only; it is not written to .mcp.json.
+export interface McpServer {
+  id: string
+  pluginId: string
+  name: string
+  type: McpServerType
+  url: string
+  description: string
+  createdAt: string
+  updatedAt: string
+  createdBy?: string
+  createdByName?: string
+  updatedBy?: string
+  updatedByName?: string
+  // Admin approval. Only the approved snapshot (approvedType/approvedUrl) is
+  // written to .mcp.json. 'pending' means type/url were never approved or
+  // changed since the last approval; git then keeps the approved values (or
+  // leaves the server out when there are none) until an admin approves.
+  status: 'approved' | 'pending'
+  approvedType?: McpServerType
+  approvedUrl?: string
+  approvedAt?: string
+  approvedBy?: string
+  approvedByName?: string
+}
+
+export type McpServerType = 'http' | 'sse'
+
+// McpServerInput is the create/update payload. `name` is only read on create
+// (the name is permanent). On update, a left-out type or description keeps its
+// stored value.
+export interface McpServerInput {
+  name?: string
+  type?: McpServerType
+  url: string
+  description?: string
 }
 
 // Agent is a plugin-level subagent definition. It is published as
@@ -228,8 +271,9 @@ export interface AuditResult {
 
 // AuditPendingItem is one change that is saved but not published yet because
 // the audit gate has not released it. `error` is set when its check failed.
+// Kind 'mcp-server' is an MCP server waiting for admin approval (not audited).
 export interface AuditPendingItem {
-  kind: 'skill' | 'agent'
+  kind: 'skill' | 'agent' | 'mcp-server'
   pluginName: string
   name: string
   since: string

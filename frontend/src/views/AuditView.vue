@@ -43,6 +43,7 @@ function itemLink(r: AuditResult): string {
 }
 
 function pendingLink(it: AuditPendingItem): string {
+  if (it.kind === 'mcp-server') return `/plugins/${it.pluginName}?tab=mcp`
   return it.kind === 'agent'
     ? `/plugins/${it.pluginName}/agents/${it.name}/edit`
     : `/plugins/${it.pluginName}/skills/${it.name}/edit`
@@ -141,11 +142,12 @@ onMounted(load)
         These changes are saved but not published: each one goes live only after
         its security check passes. A change whose check failed is held — the check
         is retried automatically, and you can publish it by hand on its plugin page.
+        An MCP server is not checked: it waits until an admin approves it on its plugin page.
       </p>
       <table class="card" style="padding: 0">
         <thead>
           <tr>
-            <th style="padding-left: 20px">Skill / agent</th>
+            <th style="padding-left: 20px">Skill / agent / MCP server</th>
             <th>State</th>
             <th>Since</th>
           </tr>
@@ -154,11 +156,13 @@ onMounted(load)
           <tr v-for="it in pending" :key="`${it.kind}:${it.pluginName}/${it.name}`">
             <td style="padding-left: 20px">
               <RouterLink class="skill-link" :to="pendingLink(it)">
-                {{ it.pluginName }} / {{ it.kind === 'agent' ? 'agent ' : '' }}{{ it.name }}
+                {{ it.pluginName }} / {{ it.kind === 'agent' ? 'agent ' : it.kind === 'mcp-server' ? 'mcp server ' : '' }}{{ it.name }}
               </RouterLink>
             </td>
             <td :class="{ muted: !it.error }">
-              {{ it.error ? `held — check failed: ${it.error}` : 'checking' }}
+              {{ it.kind === 'mcp-server'
+                ? 'waiting for admin approval'
+                : it.error ? `held — check failed: ${it.error}` : 'checking' }}
             </td>
             <td class="muted" style="white-space: nowrap"><small>{{ fmt(it.since) }}</small></td>
           </tr>

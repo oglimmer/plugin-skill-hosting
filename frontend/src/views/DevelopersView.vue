@@ -9,6 +9,7 @@ import RestPluginsSection from '../components/dev/sections/RestPluginsSection.vu
 import RestSkillsSection from '../components/dev/sections/RestSkillsSection.vue'
 import RestFilesSection from '../components/dev/sections/RestFilesSection.vue'
 import RestAgentsSection from '../components/dev/sections/RestAgentsSection.vue'
+import RestMcpServersSection from '../components/dev/sections/RestMcpServersSection.vue'
 import RestValidatorSection from '../components/dev/sections/RestValidatorSection.vue'
 import MarketplaceSection from '../components/dev/sections/MarketplaceSection.vue'
 import GitSection from '../components/dev/sections/GitSection.vue'
@@ -24,7 +25,7 @@ const isAdmin = computed(() => !!auth.user?.isAdmin)
 type SectionId =
   | 'overview' | 'auth' | 'rest'
   | 'marketplace' | 'git' | 'mcp' | 'cli' | 'audit' | 'errors'
-type RestTabId = 'auth' | 'account' | 'plugins' | 'skills' | 'files' | 'agents' | 'validator'
+type RestTabId = 'auth' | 'account' | 'plugins' | 'skills' | 'files' | 'agents' | 'mcp-servers' | 'validator'
 
 // The Security audit section documents an admin-only feature, so it is only
 // listed (and reachable) for admins. Everything else is public reference.
@@ -48,6 +49,7 @@ const restTabs: { id: RestTabId; title: string }[] = [
   { id: 'skills',    title: 'Skills' },
   { id: 'files',     title: 'Skill files' },
   { id: 'agents',    title: 'Agents' },
+  { id: 'mcp-servers', title: 'MCP servers' },
   { id: 'validator', title: 'Validator' },
 ]
 
@@ -106,6 +108,7 @@ const restTabComponent = computed(() => {
     case 'skills':    return RestSkillsSection
     case 'files':     return RestFilesSection
     case 'agents':    return RestAgentsSection
+    case 'mcp-servers': return RestMcpServersSection
     case 'validator': return RestValidatorSection
   }
   return RestAuthSection

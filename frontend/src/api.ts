@@ -1,6 +1,9 @@
 import type {
   Agent,
   AgentInput,
+  McpServer,
+  McpServerInput,
+  McpServerType,
   AuthConfig,
   BackendBuildInfo,
   Plugin,
@@ -249,6 +252,29 @@ export const api = {
   // owner, an admin, or the agent's creator.
   deleteAgent: (pluginName: string, agentName: string) =>
     request<void>(`/api/plugins/${pluginName}/agents/${agentName}`, {
+      method: 'DELETE',
+    }),
+  createMcpServer: (pluginName: string, data: McpServerInput) =>
+    request<McpServer>(`/api/plugins/${pluginName}/mcp-servers`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateMcpServer: (pluginName: string, serverName: string, data: McpServerInput) =>
+    request<McpServer>(`/api/plugins/${pluginName}/mcp-servers/${serverName}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  // Admin-only. `reviewed` is the type/url the admin looked at; the server
+  // answers 409 if the server changed since, instead of approving unseen values.
+  approveMcpServer: (pluginName: string, serverName: string, reviewed: { type: McpServerType; url: string }) =>
+    request<McpServer>(`/api/plugins/${pluginName}/mcp-servers/${serverName}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(reviewed),
+    }),
+  // Permanent, like deleteAgent: allowed for the plugin owner, an admin, or
+  // the server's creator.
+  deleteMcpServer: (pluginName: string, serverName: string) =>
+    request<void>(`/api/plugins/${pluginName}/mcp-servers/${serverName}`, {
       method: 'DELETE',
     }),
   // Admin-only override for the audit gate: publish a pending or held change

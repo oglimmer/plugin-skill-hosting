@@ -72,6 +72,9 @@ var migration0019 string
 //go:embed migrations/0020_audit_gate.sql
 var migration0020 string
 
+//go:embed migrations/0021_mcp_servers.sql
+var migration0021 string
+
 // Open opens the application's *sql.DB through pgx's database/sql adapter and
 // configures it for use behind a transaction-pool PgBouncer (the deployment in
 // front of OVH Managed PG, and the common HA layout in general).
@@ -178,6 +181,9 @@ func Migrate(db *sql.DB) error {
 	}
 	if _, err := db.Exec(migration0020); err != nil {
 		return fmt.Errorf("0020_audit_gate: %w", err)
+	}
+	if _, err := db.Exec(migration0021); err != nil {
+		return fmt.Errorf("0021_mcp_servers: %w", err)
 	}
 	return nil
 }

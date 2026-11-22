@@ -4,7 +4,7 @@ const { origin, exampleToken } = useApiExamples()
 
 const tools = [
   { name: 'list_plugins', desc: 'List all active plugins (name, description, version, owner, updatedAt).', mode: 'read' },
-  { name: 'get_plugin', desc: "Read a plugin's metadata and the lists of its skills and agents (names + descriptions, no bodies).", mode: 'read' },
+  { name: 'get_plugin', desc: "Read a plugin's metadata, the lists of its skills and agents (names + descriptions, no bodies), and its MCP servers (name, type, url, approval status).", mode: 'read' },
   { name: 'get_skill', desc: "Read a skill's description, SKILL.md body, and the list of its supporting files.", mode: 'read' },
   { name: 'create_skill', desc: 'Add a new skill to a plugin. Bumps the plugin version and rewrites the git repo.', mode: 'write' },
   { name: 'update_skill', desc: "Replace a skill's description and body. Bumps the plugin version.", mode: 'write' },
@@ -14,6 +14,9 @@ const tools = [
   { name: 'get_agent', desc: "Read a plugin agent (subagent): description, system prompt, model, tools and further frontmatter.", mode: 'read' },
   { name: 'create_agent', desc: 'Add a new agent to a plugin, published as agents/<name>.md. Claude Code exposes it as <plugin>:<name>. Bumps the plugin version.', mode: 'write' },
   { name: 'update_agent', desc: "Replace an agent's description and system prompt, and optionally its model, tools and further frontmatter. Bumps the plugin version.", mode: 'write' },
+  { name: 'create_mcp_server', desc: 'Add a remote MCP server (http or sse, https URL) to a plugin. Unless you are an admin it stays pending and reaches .mcp.json only after an admin approves it in the web UI.', mode: 'write' },
+  { name: 'update_mcp_server', desc: "Replace an MCP server's url, and optionally its type and description. A non-admin's type/url change waits for admin approval; .mcp.json keeps the approved values meanwhile.", mode: 'write' },
+  { name: 'delete_mcp_server', desc: 'Permanently remove an MCP server from a plugin (plugin owner, admin, or its creator). Bumps the plugin version.', mode: 'write' },
 ]
 </script>
 
