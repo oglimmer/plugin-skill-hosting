@@ -11,6 +11,7 @@ const tools = [
   { name: 'list_skill_files', desc: 'List supporting files attached to a skill (paths + sizes, no content).', mode: 'read' },
   { name: 'get_skill_file', desc: 'Read one supporting file. Binary files are returned as base64 (isBinary=true).', mode: 'read' },
   { name: 'upsert_skill_file', desc: 'Write a supporting file under scripts/, references/, or assets/. Bumps the plugin patch version.', mode: 'write' },
+  { name: 'delete_skill_file', desc: 'Remove one supporting file from a skill. SKILL.md cannot be deleted. Bumps the plugin patch version.', mode: 'write' },
   { name: 'get_agent', desc: "Read a plugin agent (subagent): description, system prompt, model, tools and further frontmatter.", mode: 'read' },
   { name: 'create_agent', desc: 'Add a new agent to a plugin, published as agents/<name>.md. Claude Code exposes it as <plugin>:<name>. Bumps the plugin version.', mode: 'write' },
   { name: 'update_agent', desc: "Replace an agent's description and system prompt, and optionally its model, tools and further frontmatter. Bumps the plugin version.", mode: 'write' },

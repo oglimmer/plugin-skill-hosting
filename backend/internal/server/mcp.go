@@ -236,6 +236,7 @@ func (a *App) registerMCPTools(s *mcp.Server) {
 	a.addToolListSkillFiles(s)
 	a.addToolGetSkillFile(s)
 	a.addToolUpsertSkillFile(s)
+	a.addToolDeleteSkillFile(s)
 	a.addToolGetAgent(s)
 	a.addToolCreateAgent(s)
 	a.addToolUpdateAgent(s)
@@ -698,6 +699,72 @@ func (a *App) addToolUpsertSkillFile(s *mcp.Server) {
 		return okResult(
 			fmt.Sprintf("wrote %s to %s/%s (plugin now v%s)%s", pth, p.Name, sk.Name, p.Version, a.publishNote()),
 			mcpStatusOut{OK: true, Version: p.Version, Message: "file written"},
+		)
+	}))
+}
+
+func (a *App) addToolDeleteSkillFile(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "delete_skill_file",
+		Title:       "Delete skill file",
+		Description: "Remove one supporting file from a skill. SKILL.md cannot be deleted this way. The file stays in the skill's version history. Bumps the plugin patch version and rewrites the git repo.",
+	}, instrumentMCP("delete_skill_file", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSkillFileRefIn) (*mcp.CallToolResult, mcpStatusOut, error) {
+		var zero mcpStatusOut
+		user := userFromCtx(ctx)
+		if user == nil {
+			return nil, zero, errors.New("unauthenticated")
+		}
+		p, err := a.resolvePlugin(ctx, in.Plugin)
+		if err != nil {
+			return nil, zero, err
+		}
+		sk, err := a.resolveSkill(ctx, p.ID, in.Skill)
+		if err != nil {
+			return nil, zero, err
+		}
+		pth, err := validateSkillFilePath(in.Path)
+		if err != nil {
+			return nil, zero, err
+		}
+
+		tx, err := a.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		res, err := tx.ExecContext(ctx,
+			`DELETE FROM skill_files WHERE skill_id = $1 AND path = $2`, sk.ID, pth)
+		if err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil, zero, fmt.Errorf("file %q not found", pth)
+		}
+		if err := a.recordSkillVersion(ctx, tx, sk.ID, "update", sk.Name, sk.Description, sk.Body, sk.ExtraFrontmatter, user.ID); err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
+		if err := a.bumpAndPersistPluginVersion(ctx, tx, p, semver.BumpPatch); err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
+		committed = true
+
+		if err := a.materializePluginDetached(p); err != nil {
+			return nil, zero, fmt.Errorf("git materialize: %w", err)
+		}
+		metrics.SkillFileMutationsTotal.WithLabelValues("delete", "success").Inc()
+		a.auditSkillOnChange(sk.ID)
+		return okResult(
+			fmt.Sprintf("deleted %s from %s/%s (plugin now v%s)%s", pth, p.Name, sk.Name, p.Version, a.publishNote()),
+			mcpStatusOut{OK: true, Version: p.Version, Message: "file deleted"},
 		)
 	}))
 }

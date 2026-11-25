@@ -158,6 +158,7 @@ Tools exposed:
 | `create_skill` | write | Add a new skill to a plugin |
 | `update_skill` | write | Replace a skill's description and body |
 | `upsert_skill_file` | write | Create or overwrite a supporting file under `scripts/`, `references/`, or `assets/` |
+| `delete_skill_file` | write | Remove a supporting file from a skill (kept in version history) |
 | `get_agent` | read | A plugin agent's description, system prompt, model, tools, and further frontmatter |
 | `create_agent` | write | Add a new agent (subagent) to a plugin, published as `agents/<name>.md` |
 | `update_agent` | write | Replace an agent's description and system prompt; optionally its model, tools, and further frontmatter |
