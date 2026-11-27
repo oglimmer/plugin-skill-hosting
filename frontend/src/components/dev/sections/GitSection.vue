@@ -17,7 +17,7 @@ const { exampleToken, hostNoScheme } = useApiExamples()
     <pre>git clone https://_:{{ exampleToken }}@{{ hostNoScheme }}/git/my-plugin.git</pre>
 
     <h3>Repository layout</h3>
-    <p>On every skill, agent or MCP server change the server rewrites the working tree to:</p>
+    <p>On every skill, agent, MCP server or hooks change the server rewrites the working tree to:</p>
 <pre>my-plugin/
 ├── plugin.json                # name, version, author, license, ...
 ├── .mcp.json                  # only when the plugin has MCP servers (remote http/sse)
@@ -27,8 +27,11 @@ const { exampleToken, hostNoScheme } = useApiExamples()
 │       ├── scripts/...         # if any supporting files
 │       ├── references/...
 │       └── assets/...
-└── agents/                    # only when the plugin has agents
-    └── &lt;agent-name&gt;.md        # YAML frontmatter (name, description, model, tools) + system prompt</pre>
+├── agents/                    # only when the plugin has agents
+│   └── &lt;agent-name&gt;.md        # YAML frontmatter (name, description, model, tools) + system prompt
+└── hooks/                     # only admin-approved hook files
+    ├── hooks.json             # the Claude Code hook config
+    └── ...                    # the scripts it runs (#! files are executable)</pre>
 
     <aside class="warn">
       <h4>Read-only over Git</h4>

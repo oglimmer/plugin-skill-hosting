@@ -1,7 +1,9 @@
 // Command import-plugin uploads an on-disk plugin directory into a running
 // marketplace instance through its REST API. Point it at a directory that
 // contains .claude-plugin/plugin.json (the format the server materialises into
-// git) and it will create the plugin and import every skill under skills/.
+// git) and it will create the plugin, import every skill under skills/ and
+// upload the hook files (see hooks.go). Hooks always arrive pending: an admin
+// must review and approve them on the plugin page before they are published.
 package main
 
 import (
@@ -27,6 +29,9 @@ type pluginManifest struct {
 	Author      *manifestAuthor `json:"author"`
 	Homepage    string          `json:"homepage"`
 	License     string          `json:"license"`
+	// Hooks is the optional "hooks" field: a path, a list of paths, or an
+	// inline hooks config.
+	Hooks json.RawMessage `json:"hooks"`
 }
 
 type manifestAuthor struct {
@@ -46,11 +51,13 @@ type createPluginReq struct {
 func main() {
 	baseURL := flag.String("url", os.Getenv("MARKETPLACE_URL"), "marketplace base URL (env: MARKETPLACE_URL)")
 	token := flag.String("token", os.Getenv("MARKETPLACE_TOKEN"), "API bearer token (env: MARKETPLACE_TOKEN)")
+	hooksOnly := flag.Bool("hooks-only", false, "only upload the hook files, into a plugin that already exists")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [--url URL] [--token TOKEN] <plugin-dir>\n\n", filepath.Base(os.Args[0]))
 		fmt.Fprintln(os.Stderr, "Imports an on-disk plugin into a marketplace instance via the REST API.")
 		fmt.Fprintln(os.Stderr, "The directory must contain .claude-plugin/plugin.json; any skills under")
-		fmt.Fprintln(os.Stderr, "skills/<name>/ are zipped and imported one by one.")
+		fmt.Fprintln(os.Stderr, "skills/<name>/ are zipped and imported one by one, then the files of hooks/")
+		fmt.Fprintln(os.Stderr, "are uploaded. Hooks stay pending until an admin approves them.")
 		fmt.Fprintln(os.Stderr)
 		flag.PrintDefaults()
 	}
@@ -68,12 +75,12 @@ func main() {
 	if u, err := url.Parse(*baseURL); err != nil || u.Scheme == "" || u.Host == "" {
 		fatal("invalid --url %q", *baseURL)
 	}
-	if err := run(strings.TrimRight(*baseURL, "/"), *token, flag.Arg(0)); err != nil {
+	if err := run(strings.TrimRight(*baseURL, "/"), *token, flag.Arg(0), *hooksOnly); err != nil {
 		fatal("%v", err)
 	}
 }
 
-func run(baseURL, token, pluginDir string) error {
+func run(baseURL, token, pluginDir string, hooksOnly bool) error {
 	manifest, err := readManifest(pluginDir)
 	if err != nil {
 		return fmt.Errorf("read plugin manifest: %w", err)
@@ -93,6 +100,10 @@ func run(baseURL, token, pluginDir string) error {
 		req.AuthorEmail = manifest.Author.Email
 	}
 
+	if hooksOnly {
+		return importHooks(baseURL, token, manifest, pluginDir)
+	}
+
 	fmt.Printf("Creating plugin %q...\n", manifest.Name)
 	if err := createPlugin(baseURL, token, req); err != nil {
 		return fmt.Errorf("create plugin: %w", err)
@@ -103,8 +114,7 @@ func run(baseURL, token, pluginDir string) error {
 		return fmt.Errorf("list skills: %w", err)
 	}
 	if len(skillDirs) == 0 {
-		fmt.Println("No skills/ subdirectories found; nothing else to import.")
-		return nil
+		fmt.Println("No skills/ subdirectories found.")
 	}
 	for _, sd := range skillDirs {
 		name := filepath.Base(sd)
@@ -117,8 +127,8 @@ func run(baseURL, token, pluginDir string) error {
 			return fmt.Errorf("import skill %s: %w", name, err)
 		}
 	}
-	fmt.Printf("Done. Imported %d skill(s).\n", len(skillDirs))
-	return nil
+	fmt.Printf("Imported %d skill(s).\n", len(skillDirs))
+	return importHooks(baseURL, token, manifest, pluginDir)
 }
 
 func readManifest(pluginDir string) (*pluginManifest, error) {

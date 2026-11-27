@@ -192,6 +192,16 @@ func NewRouter(app *App) http.Handler {
 				// a human admin act, deliberately not offered as an MCP tool.
 				r.With(app.requireAdminMiddleware).
 					Post("/plugins/{name}/mcp-servers/{server}/approve", app.handleApproveMCPServer)
+				// Hooks run commands on every installer's machine: saved files
+				// wait until an admin approves the reviewed state. Approve and
+				// withdraw are REST-only, deliberately not MCP tools.
+				r.Get("/plugins/{name}/hooks", app.handleGetHooks)
+				r.Put("/plugins/{name}/hooks/files/*", app.handleUpsertHookFile)
+				r.Delete("/plugins/{name}/hooks/files/*", app.handleDeleteHookFile)
+				r.With(app.requireAdminMiddleware).
+					Post("/plugins/{name}/hooks/approve", app.handleApproveHooks)
+				r.With(app.requireAdminMiddleware).
+					Post("/plugins/{name}/hooks/withdraw", app.handleWithdrawHooks)
 				// Lock / unlock are admin-only, same as for skills.
 				r.With(app.requireAdminMiddleware).
 					Post("/plugins/{name}/agents/{agent}/lock", app.handleLockAgent)

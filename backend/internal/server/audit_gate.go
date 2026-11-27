@@ -312,7 +312,7 @@ func (a *App) publishNote() string {
 
 // AuditPendingItem is one saved-but-unpublished change, for the admin audit view.
 type AuditPendingItem struct {
-	Kind       string    `json:"kind"` // "skill", "agent" or "mcp-server"
+	Kind       string    `json:"kind"` // "skill", "agent", "mcp-server" or "hooks"
 	PluginName string    `json:"pluginName"`
 	Name       string    `json:"name"`
 	Since      time.Time `json:"since"`
@@ -338,6 +338,11 @@ func (a *App) listAuditPending(ctx context.Context) ([]AuditPendingItem, error) 
 		FROM mcp_servers m JOIN plugins p ON p.id = m.plugin_id
 		WHERE p.deleted_at IS NULL
 		  AND (m.approved_url IS NULL OR m.approved_url <> m.url OR m.approved_type <> m.type)
+		UNION ALL
+		SELECT 'hooks', p.name, 'hooks', MAX(h.updated_at), ''
+		FROM hook_files h JOIN plugins p ON p.id = h.plugin_id
+		WHERE p.deleted_at IS NULL AND h.content IS DISTINCT FROM h.approved_content
+		GROUP BY p.name
 		ORDER BY 4
 	`)
 	if err != nil {

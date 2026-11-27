@@ -1,0 +1,817 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"marketplace/internal/metrics"
+	"marketplace/internal/semver"
+)
+
+// Plugin hooks. Claude Code loads hooks/hooks.json from the plugin root; its
+// commands usually run scripts that ship next to it in hooks/. Every file in
+// that folder is a HookFile (path relative to hooks/), and the config is the
+// file with path "hooks.json".
+//
+// A hook runs a command on the machine of every user who installs the plugin.
+// So the hook files are published only after a human admin approved them, as
+// one bundle: the admin reviews the diff of all files and approves the exact
+// state they saw, named by its digest. No write approves on its own, also not
+// an admin's write: approval is always the separate approve action (REST only,
+// no MCP tool, because the calling Claude may follow injected instructions).
+// See migrations/0022_hook_files.sql for the storage.
+
+const (
+	hooksDir        = "hooks"
+	hooksConfigPath = "hooks.json"
+
+	maxHookFileBytes  = 512 * 1024      // 512 KB per file
+	maxHookTotalBytes = 2 * 1024 * 1024 // 2 MB per plugin
+	maxHookFileCount  = 50
+
+	hookFileStatusApproved = "approved"
+	hookFileStatusAdded    = "added"
+	hookFileStatusChanged  = "changed"
+	hookFileStatusDeleted  = "deleted"
+
+	hooksStatusNone     = "none"
+	hooksStatusApproved = "approved"
+	hooksStatusPending  = "pending"
+)
+
+// HookFile is one file of a plugin's hooks/ folder.
+type HookFile struct {
+	Path string `json:"path"`
+	// Status is derived: approved (published as is), added (never approved),
+	// changed (published, but the live text differs), deleted (published, but
+	// removed: it leaves git on the next approval).
+	Status string `json:"status"`
+	// Content is the live text; nil when Status is deleted.
+	Content *string `json:"content,omitempty"`
+	// ApprovedContent is the published text, set only when it differs from
+	// Content (status changed or deleted), so a client can show the diff.
+	ApprovedContent *string `json:"approvedContent,omitempty"`
+	SizeBytes       int     `json:"sizeBytes"`
+	// Executable files (they start with "#!") are written with mode 0755.
+	Executable     bool       `json:"executable"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
+	UpdatedByName  *string    `json:"updatedByName,omitempty"`
+	ApprovedAt     *time.Time `json:"approvedAt,omitempty"`
+	ApprovedByName *string    `json:"approvedByName,omitempty"`
+
+	// approved is the published text, also when it equals Content.
+	approved *string
+}
+
+// PluginHooks is a plugin's whole hook bundle.
+type PluginHooks struct {
+	// Status: none (no hook files), approved (git has exactly the live
+	// files) or pending (a change waits for an admin).
+	Status string `json:"status"`
+	// Digest names the live state. The approve call must send it back, so an
+	// admin can only approve the state they reviewed.
+	Digest string     `json:"digest"`
+	Files  []HookFile `json:"files"`
+	// Published reports whether git holds any hook file now.
+	Published bool `json:"published"`
+}
+
+// HooksSummary is how the plugin detail lists the hooks: enough for a tab
+// count and a status badge.
+type HooksSummary struct {
+	Status string `json:"status"`
+	Files  int    `json:"files"`
+}
+
+var (
+	errHookFileNotFound    = errors.New("hook file not found")
+	errHooksStale          = errors.New("the hooks changed since you loaded them: reload and review them again")
+	errHooksNothingPending = errors.New("the hooks have no change waiting for approval")
+	errHooksNotPublished   = errors.New("no hooks are published")
+)
+
+// hookStatus derives the status of one file from its two copies.
+func hookStatus(live, approved *string) string {
+	switch {
+	case live == nil:
+		return hookFileStatusDeleted
+	case approved == nil:
+		return hookFileStatusAdded
+	case *live != *approved:
+		return hookFileStatusChanged
+	default:
+		return hookFileStatusApproved
+	}
+}
+
+func isExecutableHook(content string) bool { return strings.HasPrefix(content, "#!") }
+
+// hooksDigest is a sha256 over the live state of every file, in path order.
+// A deleted file counts as well, so approving a removal needs the digest too.
+func hooksDigest(files []HookFile) string {
+	sorted := make([]HookFile, len(files))
+	copy(sorted, files)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	h := sha256.New()
+	for _, f := range sorted {
+		h.Write([]byte(f.Path))
+		h.Write([]byte{0})
+		if f.Content == nil {
+			h.Write([]byte("D"))
+		} else {
+			fmt.Fprintf(h, "F%d:", len(*f.Content))
+			h.Write([]byte(*f.Content))
+		}
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func buildPluginHooks(files []HookFile) *PluginHooks {
+	out := &PluginHooks{Status: hooksStatusNone, Files: files, Digest: hooksDigest(files)}
+	if len(files) > 0 {
+		out.Status = hooksStatusApproved
+	}
+	for _, f := range files {
+		if f.Status != hookFileStatusApproved {
+			out.Status = hooksStatusPending
+		}
+		if f.approved != nil {
+			out.Published = true
+		}
+	}
+	return out
+}
+
+// --- validation ------------------------------------------------------------
+
+var validHookFileSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// validateHookFilePath canonicalises a path relative to hooks/ and enforces
+// the same structural rules as skill supporting files.
+func validateHookFilePath(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("path is required")
+	}
+	if len(p) > 256 {
+		return "", errors.New("path is too long (max 256 chars)")
+	}
+	cleaned := path.Clean(p)
+	if cleaned != p {
+		return "", errors.New("path must be canonical (no .., ./, double slashes)")
+	}
+	if strings.HasPrefix(cleaned, "/") {
+		return "", errors.New("path must be relative to the plugin's hooks/ folder")
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) > 6 {
+		return "", errors.New("path is nested too deep (max 6 segments)")
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", errors.New("invalid path segment")
+		}
+		if !validHookFileSegmentRe.MatchString(seg) {
+			return "", fmt.Errorf("invalid characters in %q (allowed: A-Z a-z 0-9 _ . -)", seg)
+		}
+	}
+	return cleaned, nil
+}
+
+// validateHookFileContent checks one file's text: size, readable UTF-8 text,
+// and for hooks.json the config shape.
+func validateHookFileContent(p, content string) error {
+	if len(content) > maxHookFileBytes {
+		return fmt.Errorf("file exceeds %d byte limit", maxHookFileBytes)
+	}
+	if !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
+		return errors.New("hook files must be UTF-8 text (an admin has to read what they approve)")
+	}
+	if p == hooksConfigPath {
+		return validateHooksJSON(content)
+	}
+	return nil
+}
+
+var hookEventRe = regexp.MustCompile(`^[A-Z][A-Za-z]{1,63}$`)
+
+// hookRequiredField names the field each hook type must set.
+var hookRequiredField = map[string]string{
+	"command": "command",
+	"prompt":  "prompt",
+	"agent":   "prompt",
+	"http":    "url",
+}
+
+// validateHooksJSON checks the shape Claude Code expects:
+//
+//	{"description": "...", "hooks": {"<Event>": [{"matcher": "...", "hooks": [{"type": "command", "command": "..."}]}]}}
+//
+// It checks the structure, not the meaning of each hook: unknown keys inside
+// a hook are allowed so newer Claude Code options keep working. Whatever the
+// file says, an admin reads it before it is published.
+func validateHooksJSON(content string) error {
+	dec := json.NewDecoder(strings.NewReader(content))
+	var doc map[string]json.RawMessage
+	if err := dec.Decode(&doc); err != nil {
+		return fmt.Errorf("hooks.json is not a JSON object: %v", err)
+	}
+	if dec.More() {
+		return errors.New("hooks.json has data after the JSON object")
+	}
+	for k := range doc {
+		if k != "hooks" && k != "description" {
+			return fmt.Errorf("hooks.json: unknown top-level key %q (allowed: hooks, description)", k)
+		}
+	}
+	if raw, ok := doc["description"]; ok {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return errors.New(`hooks.json: "description" must be a string`)
+		}
+	}
+	raw, ok := doc["hooks"]
+	if !ok {
+		return errors.New(`hooks.json needs a "hooks" object`)
+	}
+	var events map[string][]json.RawMessage
+	if err := json.Unmarshal(raw, &events); err != nil {
+		return errors.New(`hooks.json: "hooks" must map event names to arrays of matcher groups`)
+	}
+	for ev, groups := range events {
+		if !hookEventRe.MatchString(ev) {
+			return fmt.Errorf("hooks.json: %q is not a hook event name (e.g. SessionStart, PreToolUse)", ev)
+		}
+		for i, g := range groups {
+			where := fmt.Sprintf("hooks.json: %s[%d]", ev, i)
+			gd := json.NewDecoder(bytes.NewReader(g))
+			gd.DisallowUnknownFields()
+			var grp struct {
+				Matcher *string                      `json:"matcher"`
+				Hooks   []map[string]json.RawMessage `json:"hooks"`
+			}
+			if err := gd.Decode(&grp); err != nil {
+				return fmt.Errorf("%s must be {\"matcher\": \"...\", \"hooks\": [...]}: %v", where, err)
+			}
+			if len(grp.Hooks) == 0 {
+				return fmt.Errorf("%s has no hooks", where)
+			}
+			for j, h := range grp.Hooks {
+				if err := validateHookEntry(h); err != nil {
+					return fmt.Errorf("%s.hooks[%d]: %v", where, j, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateHookEntry(h map[string]json.RawMessage) error {
+	var typ string
+	if err := json.Unmarshal(h["type"], &typ); err != nil || typ == "" {
+		return errors.New(`"type" is required (command, prompt, agent or http)`)
+	}
+	field, ok := hookRequiredField[typ]
+	if !ok {
+		return fmt.Errorf("unknown type %q (allowed: command, prompt, agent, http)", typ)
+	}
+	var v string
+	if err := json.Unmarshal(h[field], &v); err != nil || strings.TrimSpace(v) == "" {
+		return fmt.Errorf("a %s hook needs a non-empty %q string", typ, field)
+	}
+	if typ == "http" {
+		u, err := url.Parse(v)
+		if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil {
+			return errors.New(`"url" must be an absolute https:// URL without credentials`)
+		}
+		if !strings.EqualFold(u.Scheme, "https") && !(strings.EqualFold(u.Scheme, "http") && isLoopbackHost(u.Hostname())) {
+			return errors.New(`"url" must use https:// (plain http:// is only allowed for localhost)`)
+		}
+	}
+	return nil
+}
+
+// --- queries ---------------------------------------------------------------
+
+const hookFileSelect = `
+	SELECT h.path, h.content, h.approved_content, h.updated_at, uu.username,
+	       h.approved_at, au.username
+	FROM hook_files h
+	LEFT JOIN users uu ON uu.id = h.updated_by
+	LEFT JOIN users au ON au.id = h.approved_by
+	WHERE h.plugin_id = $1
+	ORDER BY h.path ASC
+`
+
+// queryHookFiles loads a plugin's hook files. q is the DB or a transaction.
+func queryHookFiles(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...interface{}) (*sql.Rows, error)
+}, pluginID string) ([]HookFile, error) {
+	rows, err := q.QueryContext(ctx, hookFileSelect, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	files := []HookFile{}
+	for rows.Next() {
+		var f HookFile
+		var content, approved, updatedByName, approvedByName sql.NullString
+		var approvedAt sql.NullTime
+		if err := rows.Scan(&f.Path, &content, &approved, &f.UpdatedAt, &updatedByName,
+			&approvedAt, &approvedByName); err != nil {
+			return nil, err
+		}
+		f.Content = nullStringPtr(content)
+		f.approved = nullStringPtr(approved)
+		f.UpdatedByName = nullStringPtr(updatedByName)
+		f.ApprovedByName = nullStringPtr(approvedByName)
+		if approvedAt.Valid {
+			t := approvedAt.Time
+			f.ApprovedAt = &t
+		}
+		f.Status = hookStatus(f.Content, f.approved)
+		if f.Status == hookFileStatusChanged || f.Status == hookFileStatusDeleted {
+			f.ApprovedContent = f.approved
+		}
+		shown := f.Content
+		if shown == nil {
+			shown = f.approved
+		}
+		f.SizeBytes = len(*shown)
+		f.Executable = isExecutableHook(*shown)
+		files = append(files, f)
+	}
+	return files, rows.Err()
+}
+
+func (a *App) loadPluginHooks(ctx context.Context, pluginID string) (*PluginHooks, error) {
+	files, err := queryHookFiles(ctx, a.DB, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	return buildPluginHooks(files), nil
+}
+
+// loadHooksSummary returns nil for a plugin without hook files.
+func (a *App) loadHooksSummary(ctx context.Context, pluginID string) (*HooksSummary, error) {
+	h, err := a.loadPluginHooks(ctx, pluginID)
+	if err != nil || h.Status == hooksStatusNone {
+		return nil, err
+	}
+	return &HooksSummary{Status: h.Status, Files: len(h.Files)}, nil
+}
+
+// --- rendering -------------------------------------------------------------
+
+// writeHooksToWorkTree writes every approved hook file to targetDir/hooks/.
+// Unapproved text never reaches the tree. The caller hands in an emptied tree,
+// so a file disappears from git once its removal was approved.
+func writeHooksToWorkTree(targetDir string, files []HookFile) error {
+	for _, f := range files {
+		if f.approved == nil {
+			continue
+		}
+		// Defence in depth: values were validated on write, but they end up
+		// as commands on every installing user's machine.
+		p, err := validateHookFilePath(f.Path)
+		if err != nil || p != f.Path {
+			return fmt.Errorf("hook file %q has an invalid stored path", f.Path)
+		}
+		if err := validateHookFileContent(p, *f.approved); err != nil {
+			return fmt.Errorf("hook file %q has invalid stored content: %v", f.Path, err)
+		}
+		full := filepath.Join(targetDir, hooksDir, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		mode := os.FileMode(0o644)
+		if isExecutableHook(*f.approved) {
+			mode = 0o755
+		}
+		if err := os.WriteFile(full, []byte(*f.approved), mode); err != nil {
+			return err
+		}
+		// WriteFile keeps the mode of a file that already exists.
+		if err := os.Chmod(full, mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- writes ----------------------------------------------------------------
+//
+// Every write runs in one transaction that first locks the plugin row, so two
+// hook writes to the same plugin cannot interleave, and an approval cannot
+// race a write it did not see. Saving or deleting a file never changes what is
+// published, so it bumps nothing. Approve and withdraw change git: the first
+// publish and a withdraw bump the major, any other approved change the minor.
+
+func lockPluginRow(ctx context.Context, tx *sql.Tx, pluginID string) error {
+	var id string
+	return tx.QueryRowContext(ctx, `SELECT id FROM plugins WHERE id = $1 FOR UPDATE`, pluginID).Scan(&id)
+}
+
+func hasPendingHook(files []HookFile) bool {
+	for _, f := range files {
+		if f.Status != hookFileStatusApproved {
+			return true
+		}
+	}
+	return false
+}
+
+// upsertHookFile saves the live text of one file. p and content must already
+// be validated. It reports whether this write turned an approved (or empty)
+// bundle into a pending one, so the caller alerts the admins once per review
+// instead of once per file.
+func (a *App) upsertHookFile(ctx context.Context, plugin *Plugin, p, content string, user *User) (bool, error) {
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockPluginRow(ctx, tx, plugin.ID); err != nil {
+		return false, err
+	}
+	files, err := queryHookFiles(ctx, tx, plugin.ID)
+	if err != nil {
+		return false, err
+	}
+	wasPending := hasPendingHook(files)
+
+	total, count := len(content), 1
+	for _, f := range files {
+		if f.Path == p || f.Content == nil {
+			continue
+		}
+		total += len(*f.Content)
+		count++
+	}
+	if count > maxHookFileCount {
+		return false, &hookLimitError{fmt.Sprintf("a plugin can have at most %d hook files", maxHookFileCount)}
+	}
+	if total > maxHookTotalBytes {
+		return false, &hookLimitError{fmt.Sprintf("hook files exceed the %d byte total limit", maxHookTotalBytes)}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO hook_files (plugin_id, path, content, created_by, updated_by)
+		VALUES ($1, $2, $3, $4, $4)
+		ON CONFLICT (plugin_id, path) DO UPDATE
+		SET content = EXCLUDED.content, updated_at = now(), updated_by = EXCLUDED.updated_by
+	`, plugin.ID, p, content, user.ID); err != nil {
+		return false, err
+	}
+	if err := a.touchPluginUpdatedAt(ctx, tx, plugin.ID); err != nil {
+		return false, err
+	}
+	nowPending := wasPending
+	if !wasPending {
+		after, err := queryHookFiles(ctx, tx, plugin.ID)
+		if err != nil {
+			return false, err
+		}
+		nowPending = hasPendingHook(after)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return !wasPending && nowPending, nil
+}
+
+// hookLimitError marks a write refused by a size or count cap (a 400).
+type hookLimitError struct{ msg string }
+
+func (e *hookLimitError) Error() string { return e.msg }
+
+// deleteHookFile removes one file. A file that was never approved is gone at
+// once; a published one is only marked deleted and leaves git on the next
+// approval. Like upsertHookFile it reports whether the bundle became pending.
+func (a *App) deleteHookFile(ctx context.Context, plugin *Plugin, p string) (bool, error) {
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockPluginRow(ctx, tx, plugin.ID); err != nil {
+		return false, err
+	}
+	files, err := queryHookFiles(ctx, tx, plugin.ID)
+	if err != nil {
+		return false, err
+	}
+	var target *HookFile
+	for i := range files {
+		if files[i].Path == p {
+			target = &files[i]
+		}
+	}
+	if target == nil || target.Content == nil {
+		return false, errHookFileNotFound
+	}
+	wasPending := hasPendingHook(files)
+	if target.approved == nil {
+		_, err = tx.ExecContext(ctx, `DELETE FROM hook_files WHERE plugin_id = $1 AND path = $2`, plugin.ID, p)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE hook_files SET content = NULL, updated_at = now() WHERE plugin_id = $1 AND path = $2`, plugin.ID, p)
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := a.touchPluginUpdatedAt(ctx, tx, plugin.ID); err != nil {
+		return false, err
+	}
+	// Only a published file leaves something to approve.
+	becamePending := !wasPending && target.approved != nil
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return becamePending, nil
+}
+
+// approveHooks publishes the live state of all hook files, but only when it
+// still has the digest the admin reviewed.
+func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, user *User) error {
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockPluginRow(ctx, tx, plugin.ID); err != nil {
+		return err
+	}
+	files, err := queryHookFiles(ctx, tx, plugin.ID)
+	if err != nil {
+		return err
+	}
+	if hooksDigest(files) != digest {
+		return errHooksStale
+	}
+	if !hasPendingHook(files) {
+		return errHooksNothingPending
+	}
+	wasPublished, willPublish := false, false
+	for _, f := range files {
+		wasPublished = wasPublished || f.approved != nil
+		willPublish = willPublish || f.Content != nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE hook_files SET approved_content = content, approved_at = now(), approved_by = $2
+		WHERE plugin_id = $1 AND content IS NOT NULL AND content IS DISTINCT FROM approved_content
+	`, plugin.ID, user.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM hook_files WHERE plugin_id = $1 AND content IS NULL`, plugin.ID); err != nil {
+		return err
+	}
+	bumped := *plugin
+	kind := semver.BumpMinor
+	if wasPublished != willPublish {
+		kind = semver.BumpMajor
+	}
+	if wasPublished || willPublish {
+		if err := a.bumpAndPersistPluginVersion(ctx, tx, &bumped, kind); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	plugin.Version = bumped.Version
+	return nil
+}
+
+// withdrawHooks removes every hook file from git at once, for an emergency.
+// The live files stay, so they show as pending and can be approved again.
+func (a *App) withdrawHooks(ctx context.Context, plugin *Plugin) error {
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockPluginRow(ctx, tx, plugin.ID); err != nil {
+		return err
+	}
+	files, err := queryHookFiles(ctx, tx, plugin.ID)
+	if err != nil {
+		return err
+	}
+	if !buildPluginHooks(files).Published {
+		return errHooksNotPublished
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM hook_files WHERE plugin_id = $1 AND content IS NULL`, plugin.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE hook_files SET approved_content = NULL, approved_at = NULL, approved_by = NULL
+		WHERE plugin_id = $1
+	`, plugin.ID); err != nil {
+		return err
+	}
+	bumped := *plugin
+	if err := a.bumpAndPersistPluginVersion(ctx, tx, &bumped, semver.BumpMajor); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	plugin.Version = bumped.Version
+	return nil
+}
+
+// hooksPendingNote is appended to write results while the bundle waits.
+const hooksPendingNote = "pending admin approval, not published yet"
+
+// alertHooksPending tells the audit alert recipients that a plugin's hooks
+// wait for review. Sent when a bundle turns pending, not for every file.
+func (a *App) alertHooksPending(p *Plugin, by *User, filePath string) {
+	subject := fmt.Sprintf("[%s] hooks of %s wait for approval", a.Cfg.MarketplaceName, p.Name)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s changed the hook file %q in plugin %q on %s.\n\n", by.Username, "hooks/"+filePath, p.Name, a.Cfg.MarketplaceName)
+	sb.WriteString("The change is NOT published until an admin reviews and approves the hooks on the plugin page.\n")
+	sb.WriteString("Hooks run commands on the machine of every user who installs the plugin. Read every changed file before you approve.\n")
+	if base := strings.TrimRight(a.Cfg.PublicBaseURL, "/"); base != "" {
+		fmt.Fprintf(&sb, "\n%s/plugins/%s?tab=hooks\n", base, p.Name)
+	}
+	body := sb.String()
+	if !a.Email.Configured() || len(a.Cfg.AuditAlertEmails) == 0 {
+		log.Printf("hooks pending approval (email not sent — %s):\n%s",
+			emailDisabledReason(a.Email.Configured(), len(a.Cfg.AuditAlertEmails)), body)
+		return
+	}
+	go func() {
+		if err := a.Email.Send(a.Cfg.AuditAlertEmails, subject, body); err != nil {
+			log.Printf("ERROR: hooks approval alert: %v\nalert body:\n%s", err, body)
+		}
+	}()
+}
+
+// republishHooks rebuilds the git repo after a committed approve/withdraw.
+// The database is the source of truth, so a git failure is logged, not
+// returned (same rule as republishMCPServers).
+func (a *App) republishHooks(p *Plugin) {
+	if err := a.materializePluginDetached(p); err != nil {
+		log.Printf("ERROR: git materialize after hooks change in plugin %q (saved in the database; the next publish retries): %v", p.Name, err)
+	}
+}
+
+// --- REST handlers ---------------------------------------------------------
+
+type hookFileUpsertReq struct {
+	Content *string `json:"content"`
+}
+
+type hooksApproveReq struct {
+	Digest string `json:"digest"`
+}
+
+func (a *App) handleGetHooks(w http.ResponseWriter, r *http.Request) {
+	p := a.loadActivePluginOrRespond(w, r)
+	if p == nil {
+		return
+	}
+	h, err := a.loadPluginHooks(r.Context(), p.ID)
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	writeJSON(w, http.StatusOK, h)
+}
+
+func (a *App) handleUpsertHookFile(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	p := a.loadActivePluginOrRespond(w, r)
+	if p == nil {
+		return
+	}
+	pth, err := validateHookFilePath(filePathParam(r))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req hookFileUpsertReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*maxHookFileBytes)).Decode(&req); err != nil || req.Content == nil {
+		writeErr(w, http.StatusBadRequest, `body must be {"content": "..."}`)
+		return
+	}
+	if err := validateHookFileContent(pth, *req.Content); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	becamePending, err := a.upsertHookFile(r.Context(), p, pth, *req.Content, user)
+	var limitErr *hookLimitError
+	if errors.As(err, &limitErr) {
+		writeErr(w, http.StatusBadRequest, limitErr.Error())
+		return
+	}
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	metrics.HookMutationsTotal.WithLabelValues("upsert", "success").Inc()
+	if becamePending {
+		a.alertHooksPending(p, user, pth)
+	}
+	a.handleGetHooks(w, r)
+}
+
+func (a *App) handleDeleteHookFile(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	p := a.loadActivePluginOrRespond(w, r)
+	if p == nil {
+		return
+	}
+	pth, err := validateHookFilePath(filePathParam(r))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	becamePending, err := a.deleteHookFile(r.Context(), p, pth)
+	if errors.Is(err, errHookFileNotFound) {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	metrics.HookMutationsTotal.WithLabelValues("delete", "success").Inc()
+	if becamePending {
+		a.alertHooksPending(p, user, pth)
+	}
+	a.handleGetHooks(w, r)
+}
+
+// handleApproveHooks publishes the live hook files. Admin-only; the body
+// names the digest of the state the admin reviewed (409 when it changed).
+func (a *App) handleApproveHooks(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if user == nil || !user.IsAdmin {
+		writeErr(w, http.StatusForbidden, "only an admin can approve hooks")
+		return
+	}
+	p := a.loadActivePluginOrRespond(w, r)
+	if p == nil {
+		return
+	}
+	var req hooksApproveReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Digest == "" {
+		writeErr(w, http.StatusBadRequest, `body must name the reviewed state: {"digest": "..."}`)
+		return
+	}
+	err := a.approveHooks(r.Context(), p, req.Digest, user)
+	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	a.republishHooks(p)
+	metrics.HookMutationsTotal.WithLabelValues("approve", "success").Inc()
+	a.handleGetHooks(w, r)
+}
+
+// handleWithdrawHooks takes every hook file out of git. Admin-only.
+func (a *App) handleWithdrawHooks(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if user == nil || !user.IsAdmin {
+		writeErr(w, http.StatusForbidden, "only an admin can withdraw hooks")
+		return
+	}
+	p := a.loadActivePluginOrRespond(w, r)
+	if p == nil {
+		return
+	}
+	err := a.withdrawHooks(r.Context(), p)
+	if errors.Is(err, errHooksNotPublished) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	a.republishHooks(p)
+	metrics.HookMutationsTotal.WithLabelValues("withdraw", "success").Inc()
+	a.handleGetHooks(w, r)
+}

@@ -44,6 +44,7 @@ function itemLink(r: AuditResult): string {
 
 function pendingLink(it: AuditPendingItem): string {
   if (it.kind === 'mcp-server') return `/plugins/${it.pluginName}?tab=mcp`
+  if (it.kind === 'hooks') return `/plugins/${it.pluginName}?tab=hooks`
   return it.kind === 'agent'
     ? `/plugins/${it.pluginName}/agents/${it.name}/edit`
     : `/plugins/${it.pluginName}/skills/${it.name}/edit`
@@ -147,7 +148,7 @@ onMounted(load)
       <table class="card" style="padding: 0">
         <thead>
           <tr>
-            <th style="padding-left: 20px">Skill / agent / MCP server</th>
+            <th style="padding-left: 20px">Skill / agent / MCP server / hooks</th>
             <th>State</th>
             <th>Since</th>
           </tr>
@@ -160,7 +161,7 @@ onMounted(load)
               </RouterLink>
             </td>
             <td :class="{ muted: !it.error }">
-              {{ it.kind === 'mcp-server'
+              {{ it.kind === 'mcp-server' || it.kind === 'hooks'
                 ? 'waiting for admin approval'
                 : it.error ? `held — check failed: ${it.error}` : 'checking' }}
             </td>

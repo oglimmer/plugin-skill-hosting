@@ -43,6 +43,8 @@ export interface Plugin {
   skills?: Skill[]
   agents?: Agent[]
   mcpServers?: McpServer[]
+  // Set when the plugin ships hook files; the hooks tab loads the files.
+  hooks?: HooksSummary
 }
 
 // McpServer is a remote MCP server a plugin ships. All of a plugin's servers
@@ -76,6 +78,45 @@ export interface McpServer {
 }
 
 export type McpServerType = 'http' | 'sse'
+
+// Hooks: the files of the plugin's hooks/ folder. hooks.json is the Claude
+// Code hook config, the other files are the scripts it runs. A hook runs a
+// command on every installer's machine, so the files reach git only after an
+// admin approved them, all together, as one reviewed state (the digest).
+export interface HooksSummary {
+  status: HooksStatus
+  files: number
+}
+
+export type HooksStatus = 'none' | 'approved' | 'pending'
+
+// approved: published as is. added: never approved. changed: published, but
+// the live text differs. deleted: published, removed on the next approval.
+export type HookFileStatus = 'approved' | 'added' | 'changed' | 'deleted'
+
+export interface HookFile {
+  path: string
+  status: HookFileStatus
+  // The live text; missing when status is 'deleted'.
+  content?: string
+  // The published text, set when it differs from content.
+  approvedContent?: string
+  sizeBytes: number
+  executable: boolean
+  updatedAt: string
+  updatedByName?: string
+  approvedAt?: string
+  approvedByName?: string
+}
+
+export interface PluginHooks {
+  status: HooksStatus
+  // Names the live state; approve must send it back.
+  digest: string
+  files: HookFile[]
+  // Whether git holds any hook file now.
+  published: boolean
+}
 
 // McpServerInput is the create/update payload. `name` is only read on create
 // (the name is permanent). On update, a left-out type or description keeps its
@@ -271,9 +312,10 @@ export interface AuditResult {
 
 // AuditPendingItem is one change that is saved but not published yet because
 // the audit gate has not released it. `error` is set when its check failed.
-// Kind 'mcp-server' is an MCP server waiting for admin approval (not audited).
+// Kinds 'mcp-server' and 'hooks' wait for admin approval (not audited); a
+// 'hooks' item stands for all of one plugin's hook files.
 export interface AuditPendingItem {
-  kind: 'skill' | 'agent' | 'mcp-server'
+  kind: 'skill' | 'agent' | 'mcp-server' | 'hooks'
   pluginName: string
   name: string
   since: string

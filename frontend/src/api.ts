@@ -4,6 +4,7 @@ import type {
   McpServer,
   McpServerInput,
   McpServerType,
+  PluginHooks,
   AuthConfig,
   BackendBuildInfo,
   Plugin,
@@ -90,6 +91,11 @@ export function errMsg(e: unknown, fallback = 'something went wrong'): string {
   if (e instanceof Error) return e.message || fallback
   if (typeof e === 'string') return e
   return fallback
+}
+
+// encodePath escapes each segment of a slash-separated file path.
+function encodePath(path: string): string {
+  return path.split('/').map(encodeURIComponent).join('/')
 }
 
 // errStatus pulls the HTTP status out of a caught error, or undefined if the
@@ -276,6 +282,29 @@ export const api = {
   deleteMcpServer: (pluginName: string, serverName: string) =>
     request<void>(`/api/plugins/${pluginName}/mcp-servers/${serverName}`, {
       method: 'DELETE',
+    }),
+  // Hooks. Saving or deleting a file never publishes it; approve (admin)
+  // publishes the reviewed state, named by its digest (409 when it changed).
+  getHooks: (pluginName: string) =>
+    request<PluginHooks>(`/api/plugins/${pluginName}/hooks`),
+  putHookFile: (pluginName: string, path: string, content: string) =>
+    request<PluginHooks>(`/api/plugins/${pluginName}/hooks/files/${encodePath(path)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  deleteHookFile: (pluginName: string, path: string) =>
+    request<PluginHooks>(`/api/plugins/${pluginName}/hooks/files/${encodePath(path)}`, {
+      method: 'DELETE',
+    }),
+  approveHooks: (pluginName: string, digest: string) =>
+    request<PluginHooks>(`/api/plugins/${pluginName}/hooks/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ digest }),
+    }),
+  // Admin-only emergency switch: takes every hook file out of git.
+  withdrawHooks: (pluginName: string) =>
+    request<PluginHooks>(`/api/plugins/${pluginName}/hooks/withdraw`, {
+      method: 'POST',
     }),
   // Admin-only override for the audit gate: publish a pending or held change
   // without a passed security check.

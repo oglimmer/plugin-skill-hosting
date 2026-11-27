@@ -151,7 +151,7 @@ Tools exposed:
 | Tool | Mode | Purpose |
 | --- | --- | --- |
 | `list_plugins` | read | List all active plugins |
-| `get_plugin` | read | Plugin metadata + skill list + agent list + MCP servers (name, type, url) |
+| `get_plugin` | read | Plugin metadata + skill list + agent list + MCP servers (name, type, url) + hooks summary |
 | `get_skill` | read | A skill's description, SKILL.md body, and file list |
 | `list_skill_files` | read | Paths + sizes of supporting files |
 | `get_skill_file` | read | One file's content; binary returned as base64 |
@@ -165,6 +165,10 @@ Tools exposed:
 | `create_mcp_server` | write | Add a remote MCP server (http/sse, https URL) to a plugin; published in `.mcp.json` only after an admin approves it in the web UI (also when an admin calls the tool) |
 | `update_mcp_server` | write | Replace an MCP server's url; optionally its type and description. A type/url change waits for admin approval (also when an admin calls the tool) |
 | `delete_mcp_server` | write | Remove an MCP server permanently (plugin owner, admin, or its creator) |
+| `get_hooks` | read | A plugin's hook files (its `hooks/` folder) with their status (approved, added, changed, deleted) |
+| `get_hook_file` | read | One hook file's live text, and the published text when it differs |
+| `upsert_hook_file` | write | Create or replace a hook file (text only); always pending, also when an admin calls the tool |
+| `delete_hook_file` | write | Remove a hook file; a published file stays in git until an admin approves the removal |
 | `get_marketplace_url` | read | The caller's personal marketplace URL and the `claude plugin marketplace add` command for it |
 
 The server also exposes one prompt, `setup_marketplace`, which asks the client to call `get_marketplace_url` and run the command.
@@ -479,6 +483,11 @@ Token-gated (Bearer JWT or API token; HTTP Basic with token as password is also 
 - `PUT /api/plugins/:name/mcp-servers/:server` `{url, type?, description?}` — update an MCP server (omitted optional fields keep their value)
 - `DELETE /api/plugins/:name/mcp-servers/:server` — delete an MCP server permanently (plugin owner, admin, or the server's creator)
 - `POST /api/plugins/:name/mcp-servers/:server/approve` `{type, url}` — publish the server's current type/url in `.mcp.json` (admin only); `409` if the server changed since the admin loaded it or nothing is pending. Non-admin creates and type/url edits stay `pending` until then
+- `GET /api/plugins/:name/hooks` — all hook files with their live and published text, the bundle `status` (`none` | `approved` | `pending`) and the `digest` of the live state
+- `PUT /api/plugins/:name/hooks/files/<path>` `{content}` — create or replace a hook file (text only; max 512 KB per file, 2 MB / 50 files per plugin). Never published by itself, also not for an admin
+- `DELETE /api/plugins/:name/hooks/files/<path>` — delete a hook file; a published one stays in git until the removal is approved
+- `POST /api/plugins/:name/hooks/approve` `{digest}` — publish the reviewed state of all hook files (admin only); `409` if any file changed since that state or nothing is pending
+- `POST /api/plugins/:name/hooks/withdraw` — take every hook file out of git at once (admin only); the files stay saved as pending
 - `GET /api/plugins/:name/deleted-skills` — list soft-deleted skills for the restore UI
 - `POST /api/plugins/:name/skills/:skill/restore` — un-soft-delete
 - `GET /api/plugins/:name/skills/:skill/versions` — full edit history (newest first)
@@ -566,6 +575,33 @@ The plugin version is bumped only when `.mcp.json` actually changes: publishing 
 
 MCP servers are managed on the plugin page ("mcp servers" tab), through `/api/plugins/{name}/mcp-servers`, and through the MCP tools `create_mcp_server` / `update_mcp_server` / `delete_mcp_server` (`get_plugin` lists them with their `status`). Like agents, servers have no version history: a delete is permanent and is allowed for the plugin owner, an admin, or the server's creator.
 
+### Hooks
+
+A plugin can also ship **Claude Code hooks**. They are the files of the plugin's `hooks/` folder: `hooks/hooks.json` is the hook config that Claude Code loads, the other files are the scripts it runs:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/on-start.sh\"" }]
+      }
+    ]
+  }
+}
+```
+
+A hook runs a command on the machine of every user who installs the plugin, so hooks are gated harder than anything else:
+
+- **Every write is pending.** Saving or deleting a hook file never publishes it: not for a non-admin, not for an admin in the web UI or REST, not through MCP. Git keeps the last approved files meanwhile; a file that was never approved is left out.
+- **One reviewed bundle.** An admin approves all hook files together on the plugin page ("hooks" tab), which shows the diff of every pending file. The approve call names the `digest` of the state the admin saw, so a file changed after the review is never approved unseen (`409`). There is deliberately no MCP tool for approving.
+- **Withdraw.** An admin can take every hook file out of git at once (`POST .../hooks/withdraw`), for example when a hook turns out to be harmful. The files stay saved as pending.
+- **Text only.** An admin has to be able to read what they approve: UTF-8 text, max 512 KB per file, 2 MB and 50 files per plugin. A file that starts with `#!` is published with mode `0755`. `hooks.json` is checked for the hook config shape (event → matcher groups → hooks of type `command`, `prompt`, `agent` or `http`; `http` needs an https URL).
+- Pending hooks are listed in the "Waiting to publish" section of the admin audit page, and when SMTP and `AUDIT_ALERT_EMAILS` are configured the alert recipients get an email when a plugin's hooks turn pending (once per review, not per file).
+
+The plugin version is bumped only on approve and withdraw: the first publish and a withdraw bump the major, any other approved change the minor. Hook files have no version history. The security audit does not scan hooks; the admin review is the gate.
+
 ## Importing an existing plugin
 
 A small Go CLI at [`backend/cmd/import-plugin`](backend/cmd/import-plugin) uploads an on-disk plugin directory into a running marketplace via the REST API. It accepts any directory that follows the layout above — including the output of `git clone` against another instance — so it works for one-off migrations between servers or for seeding a fresh marketplace from a local checkout.
@@ -583,19 +619,20 @@ What it does:
 
 1. Reads `<dir>/.claude-plugin/plugin.json` and `POST`s the metadata (name, description, author, homepage, license) to `/api/plugins`. The server assigns the version.
 2. For each `skills/<name>/` subdirectory, zips it in memory and `POST`s to `/api/plugins/{name}/skills/import` — the same endpoint the web UI's "Import skill" button uses, so the server handles SKILL.md parsing, supporting-file validation, binary detection, and the version snapshot.
-3. The plugin's bare git repo is materialised after the last skill lands, so `git clone` and the marketplace feed pick up the new entry immediately.
+3. Uploads every text file under `hooks/` to `PUT /api/plugins/{name}/hooks/files/<path>`, `hooks.json` last. When `plugin.json` names hook configs in its `hooks` field (a path, a list of paths, or an inline object), they are merged into one `hooks/hooks.json`; the merged config files are not uploaded again. Binary files, and keys the marketplace does not support (e.g. `modules`), are skipped with a warning. The hooks stay pending until an admin approves them.
+4. The plugin's bare git repo is materialised after the last skill lands, so `git clone` and the marketplace feed pick up the new entry immediately.
 
-The tool is intentionally not idempotent: if a plugin with the same name already exists, the create call fails with `409 plugin name already taken` and the importer aborts before touching any skills. Delete the existing plugin (or rename the incoming one) and re-run.
+The tool is intentionally not idempotent: if a plugin with the same name already exists, the create call fails with `409 plugin name already taken` and the importer aborts before touching any skills. Delete the existing plugin (or rename the incoming one) and re-run, or use `--hooks-only` to add hooks to it.
 
-`--url` / `--token` flags override the env vars if both are set.
+`--url` / `--token` flags override the env vars if both are set. `--hooks-only` skips the plugin create and the skills, and only uploads the hook files into a plugin that already exists.
 
 ## What this is *not*
 
 - A SaaS product with clear tenant separation — it is a single-tenant sharing platform for one organization, with no isolation between users
 - User/Password has no email verification, password reset as it's only for dev testing
 - No SKILL.md frontmatter beyond `name` and `description` (no `allowed-tools`, `arguments`, etc.)
-- A plugin may contain skills, agents and remote MCP servers only — no commands, hooks, or local (stdio) MCP servers as plugin contents. (This service also *exposes* its own MCP server at `/mcp` so clients can edit plugins; that is separate from the MCP servers a plugin ships.)
-- The `import-plugin` CLI imports skills only; an `agents/` folder or `.mcp.json` in the source plugin is not imported.
+- A plugin may contain skills, agents, remote MCP servers and hooks only — no commands, output styles, or local (stdio) MCP servers as plugin contents. (This service also *exposes* its own MCP server at `/mcp` so clients can edit plugins; that is separate from the MCP servers a plugin ships.)
+- The `import-plugin` CLI imports skills and hooks only; an `agents/` folder or `.mcp.json` in the source plugin is not imported.
 
 Each of these is straightforward to add later — the data model and API leave room.
 

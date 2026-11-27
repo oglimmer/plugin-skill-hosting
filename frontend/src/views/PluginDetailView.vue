@@ -5,6 +5,7 @@ import { storeToRefs } from 'pinia'
 import { api, errMsg, errStatus } from '../api'
 import type { Agent, McpServer, McpServerType, Skill } from '../types'
 import ErrorAlert from '../components/ErrorAlert.vue'
+import PluginHooksTab from '../components/PluginHooksTab.vue'
 import ErrorView from './ErrorView.vue'
 import { useAuthStore } from '../stores/auth'
 import { usePluginStore } from '../stores/plugins'
@@ -70,10 +71,11 @@ const error = ref('')
 // loaded plugin stays on screen.
 const loadErrorCode = ref<number | null>(null)
 const copied = ref('')
-type PluginTab = 'skills' | 'agents' | 'mcp' | 'connect'
-// ?tab=mcp (used by the admin approval alert and the audit page) opens a tab.
+type PluginTab = 'skills' | 'agents' | 'mcp' | 'hooks' | 'connect'
+// ?tab=mcp / ?tab=hooks (used by the admin approval alerts and the audit page)
+// opens a tab.
 function tabFromQuery(tab: unknown): PluginTab {
-  return tab === 'agents' || tab === 'mcp' || tab === 'connect' ? tab : 'skills'
+  return tab === 'agents' || tab === 'mcp' || tab === 'hooks' || tab === 'connect' ? tab : 'skills'
 }
 const activeTab = ref<PluginTab>(tabFromQuery(route.query.tab))
 // In enterprise mode the manual install command is tucked behind expert mode,
@@ -142,6 +144,13 @@ async function load() {
   } finally {
     loading.value = false
   }
+}
+
+// After a hooks change: refresh the version and the tab count without the
+// full-page loading state, so the hooks tab stays mounted.
+async function reloadPluginQuietly() {
+  if (!plugin.value) return
+  try { await pluginStore.loadPlugin(plugin.value.name) } catch {}
 }
 
 async function restoreSkill(name: string) {
@@ -544,6 +553,17 @@ watch(() => route.query.tab, (tab) => {
         type="button"
         class="pd-tab"
         role="tab"
+        :class="{ 'pd-tab--active': activeTab === 'hooks' }"
+        :aria-selected="activeTab === 'hooks'"
+        @click="activeTab = 'hooks'"
+      >
+        hooks
+        <span class="pd-tab__count">[{{ plugin.hooks?.files ?? 0 }}]</span>
+      </button>
+      <button
+        type="button"
+        class="pd-tab"
+        role="tab"
         :class="{ 'pd-tab--active': activeTab === 'connect' }"
         :aria-selected="activeTab === 'connect'"
         @click="activeTab = 'connect'"
@@ -929,6 +949,16 @@ watch(() => route.query.tab, (tab) => {
           </tr>
         </tbody>
       </table>
+    </section>
+
+    <!-- HOOKS tab -->
+    <section v-if="activeTab === 'hooks'" role="tabpanel">
+      <PluginHooksTab
+        :plugin-name="plugin.name"
+        :is-authed="isAuthed"
+        :is-admin="isAdmin"
+        @changed="reloadPluginQuietly"
+      />
     </section>
 
     <!-- CONNECT & META tab -->

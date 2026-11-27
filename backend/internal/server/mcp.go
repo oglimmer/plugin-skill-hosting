@@ -74,6 +74,7 @@ type mcpPluginDetail struct {
 	Skills      []mcpSkillSummary `json:"skills"`
 	Agents      []mcpAgentSummary `json:"agents"`
 	MCPServers  []mcpServerDetail `json:"mcpServers"`
+	Hooks       *HooksSummary     `json:"hooks,omitempty" jsonschema:"set when the plugin ships hook files; see get_hooks"`
 }
 
 type mcpSkillFileBrief struct {
@@ -243,6 +244,7 @@ func (a *App) registerMCPTools(s *mcp.Server) {
 	a.addToolCreateMCPServer(s)
 	a.addToolUpdateMCPServer(s)
 	a.addToolDeleteMCPServer(s)
+	a.registerHookTools(s)
 	a.addToolGetMarketplaceURL(s)
 	a.addPromptSetupMarketplace(s)
 }
@@ -280,7 +282,7 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_plugin",
 		Title:       "Get plugin",
-		Description: "Read a plugin's metadata, the lists of its skills and agents (names + descriptions, no bodies), and its MCP servers (name, type, url, description).",
+		Description: "Read a plugin's metadata, the lists of its skills and agents (names + descriptions, no bodies), its MCP servers (name, type, url, description), and a summary of its hook files (see get_hooks).",
 	}, instrumentMCP("get_plugin", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpPluginRefIn) (*mcp.CallToolResult, mcpPluginDetail, error) {
 		var zero mcpPluginDetail
 		if userFromCtx(ctx) == nil {
@@ -340,8 +342,17 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 		for i := range mcpServers {
 			out.MCPServers = append(out.MCPServers, toMCPServerDetail(&mcpServers[i]))
 		}
-		return okResult(fmt.Sprintf("plugin %q v%s, %d skill(s), %d agent(s), %d mcp server(s)",
-			p.Name, p.Version, len(out.Skills), len(out.Agents), len(out.MCPServers)), out)
+		hooks, err := a.loadHooksSummary(ctx, p.ID)
+		if err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
+		out.Hooks = hooks
+		hookNote := ""
+		if hooks != nil {
+			hookNote = fmt.Sprintf(", %d hook file(s) (%s)", hooks.Files, hooks.Status)
+		}
+		return okResult(fmt.Sprintf("plugin %q v%s, %d skill(s), %d agent(s), %d mcp server(s)%s",
+			p.Name, p.Version, len(out.Skills), len(out.Agents), len(out.MCPServers), hookNote), out)
 	}))
 }
 

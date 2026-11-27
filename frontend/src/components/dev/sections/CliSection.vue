@@ -29,17 +29,21 @@ go build -o import-plugin ./cmd/import-plugin</pre>
       <code>skills/&lt;name&gt;/</code> with a <code>SKILL.md</code> at the
       root of each skill folder. This is the same layout the server
       materialises into git, so the output of <code>git clone</code> of one
-      marketplace can be fed directly to the importer of another.
+      marketplace can be fed directly to the importer of another. Every text
+      file under <code>hooks/</code> is uploaded as a hook file.
     </p>
 <pre>my-plugin/
 ├── .claude-plugin/
 │   └── plugin.json
-└── skills/
-    ├── foo/
-    │   ├── SKILL.md
-    │   └── scripts/run.sh
-    └── bar/
-        └── SKILL.md</pre>
+├── skills/
+│   ├── foo/
+│   │   ├── SKILL.md
+│   │   └── scripts/run.sh
+│   └── bar/
+│       └── SKILL.md
+└── hooks/
+    ├── hooks.json
+    └── on-start.sh</pre>
 
     <h3>Configuration</h3>
     <table class="dev-table">
@@ -57,6 +61,11 @@ go build -o import-plugin ./cmd/import-plugin</pre>
           <td><code>MARKETPLACE_TOKEN</code></td>
           <td>Your API token (shown on the home page).</td>
         </tr>
+        <tr>
+          <td><code>--hooks-only</code></td>
+          <td></td>
+          <td>Only upload the hook files, into a plugin that already exists.</td>
+        </tr>
       </tbody>
     </table>
     <p class="muted">Flags take precedence over env vars.</p>
@@ -69,7 +78,10 @@ MARKETPLACE_TOKEN={{ exampleToken }} \
 Creating plugin "my-plugin"...
 Importing skill "foo"...
 Importing skill "bar"...
-Done. Imported 2 skill(s).</pre>
+Imported 2 skill(s).
+Uploading hook file "hooks/on-start.sh"...
+Uploading hook file "hooks/hooks.json"...
+Done. Uploaded 2 hook file(s). They are NOT published yet: ...</pre>
 
     <h3>What happens server-side</h3>
     <ul class="dev-list">
@@ -84,6 +96,15 @@ Done. Imported 2 skill(s).</pre>
         parses <code>SKILL.md</code>, validates every supporting-file path, and
         inserts the skill plus its files in a single transaction. Same code
         path the web UI's "Import skill" button uses.
+      </li>
+      <li>
+        <strong>Hooks</strong> — every text file under <code>hooks/</code> is
+        sent to <code>PUT /api/plugins/{name}/hooks/files/{path}</code>, with
+        <code>hooks.json</code> last. When <code>plugin.json</code> names hook
+        configs in its <code>hooks</code> field, they are merged into one
+        <code>hooks.json</code>. Binary files and keys the marketplace does not
+        support are skipped with a warning. The hooks are pending: an admin
+        must approve them on the plugin page before they are published.
       </li>
       <li>
         After all skills land, the plugin's bare git repo is re-materialised

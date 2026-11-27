@@ -94,6 +94,14 @@ var (
 		[]string{"action", "result"},
 	)
 
+	HookMutationsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "psh_hook_mutations_total",
+			Help: "Plugin hook mutation count by action (upsert|delete|approve|withdraw) and result.",
+		},
+		[]string{"action", "result"},
+	)
+
 	GitMaterializeDuration = prometheus.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "psh_git_materialize_duration_seconds",
@@ -223,6 +231,7 @@ func init() {
 		SkillFileMutationsTotal,
 		AgentMutationsTotal,
 		MCPServerMutationsTotal,
+		HookMutationsTotal,
 		GitMaterializeDuration,
 		GitMaterializeTotal,
 		ClaudeValidationDuration,

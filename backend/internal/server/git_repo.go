@@ -362,7 +362,7 @@ func workTreeHasCommit(ctx context.Context, work string) bool {
 }
 
 // renderPluginInto writes the full plugin file tree (manifest, skills,
-// supporting files, agents, .mcp.json, README) into targetDir. The caller is responsible for
+// supporting files, agents, .mcp.json, hooks, README) into targetDir. The caller is responsible for
 // emptying targetDir first if a clean slate is desired — renderPluginInto
 // only creates and overwrites, it does not delete stale files.
 //
@@ -454,6 +454,15 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 		return err
 	}
 	if err := writeMCPJSONToWorkTree(targetDir, mcpServers); err != nil {
+		return err
+	}
+
+	// Only approved hook text is rendered (see hooks.go).
+	hookFiles, err := queryHookFiles(ctx, a.DB, p.ID)
+	if err != nil {
+		return err
+	}
+	if err := writeHooksToWorkTree(targetDir, hookFiles); err != nil {
 		return err
 	}
 

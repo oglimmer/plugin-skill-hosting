@@ -1,0 +1,489 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { api, errMsg, errStatus } from '../api'
+import type { HookFile, HookFileStatus, PluginHooks } from '../types'
+import DiffView from './DiffView.vue'
+import ErrorAlert from './ErrorAlert.vue'
+import { useConfirm } from '../composables/useConfirm'
+
+// The hooks tab of the plugin page: the files of the plugin's hooks/ folder.
+// Saving or deleting a file never publishes it. An admin reviews the diff of
+// all pending files and approves that exact state (its digest); only then
+// does git get the files.
+
+const props = defineProps<{ pluginName: string; isAuthed: boolean; isAdmin: boolean }>()
+// The plugin version and tab count change on approve/withdraw/write.
+const emit = defineEmits<{ changed: [] }>()
+
+const { confirm } = useConfirm()
+
+const hooks = ref<PluginHooks | null>(null)
+const loading = ref(true)
+const error = ref('')
+
+// refresh keeps the current error: it runs after a failed action, to show
+// the state the action failed against.
+async function load(refresh = false) {
+  loading.value = true
+  if (!refresh) error.value = ''
+  try {
+    hooks.value = await api.getHooks(props.pluginName)
+  } catch (e: unknown) {
+    if (!refresh) error.value = errMsg(e)
+  } finally {
+    loading.value = false
+  }
+}
+watch(() => props.pluginName, () => load(), { immediate: true })
+
+const files = computed(() => hooks.value?.files ?? [])
+const pendingFiles = computed(() => files.value.filter((f) => f.status !== 'approved'))
+const hasConfig = computed(() => files.value.some((f) => f.path === 'hooks.json' && f.status !== 'deleted'))
+
+const statusLabel: Record<HookFileStatus, string> = {
+  approved: 'published',
+  added: 'new — not published',
+  changed: 'changed — not published',
+  deleted: 'deleted — still published',
+}
+
+function fmtSize(n: number): string {
+  return n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`
+}
+function fmt(d?: string | null) {
+  return d ? new Date(d).toLocaleString() : ''
+}
+
+// ─── View one file ─────────────────────────────────────────────────
+const viewing = ref<string | null>(null)
+const viewed = computed(() => files.value.find((f) => f.path === viewing.value) ?? null)
+function toggleView(f: HookFile) {
+  viewing.value = viewing.value === f.path ? null : f.path
+}
+
+// ─── Add / edit ────────────────────────────────────────────────────
+// editing is null (closed), '' (adding) or the path being edited.
+const editing = ref<string | null>(null)
+const form = ref({ path: '', content: '' })
+const saving = ref(false)
+const formError = ref('')
+
+const configTemplate = `{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\\"\${CLAUDE_PLUGIN_ROOT}/hooks/on-start.sh\\""
+          }
+        ]
+      }
+    ]
+  }
+}
+`
+
+function startAdd() {
+  form.value = hasConfig.value ? { path: '', content: '' } : { path: 'hooks.json', content: configTemplate }
+  formError.value = ''
+  editing.value = ''
+}
+function startEdit(f: HookFile) {
+  form.value = { path: f.path, content: f.content ?? f.approvedContent ?? '' }
+  formError.value = ''
+  editing.value = f.path
+}
+function cancelEdit() {
+  editing.value = null
+  formError.value = ''
+}
+
+async function save() {
+  const path = form.value.path.trim()
+  if (!path) {
+    formError.value = 'path is required'
+    return
+  }
+  saving.value = true
+  formError.value = ''
+  try {
+    hooks.value = await api.putHookFile(props.pluginName, path, form.value.content)
+    editing.value = null
+    emit('changed')
+  } catch (e: unknown) {
+    formError.value = errMsg(e)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function remove(f: HookFile) {
+  const published = f.status !== 'added'
+  const ok = await confirm({
+    title: `Delete hooks/${f.path}`,
+    message: published
+      ? 'The file stays in git until an admin approves the removal.'
+      : 'The file was never published, so it is gone at once.',
+    confirmLabel: 'Delete file',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    hooks.value = await api.deleteHookFile(props.pluginName, f.path)
+    if (viewing.value === f.path) viewing.value = null
+    emit('changed')
+  } catch (e: unknown) {
+    error.value = errMsg(e)
+  }
+}
+
+// ─── Admin: approve / withdraw ─────────────────────────────────────
+async function approve() {
+  const h = hooks.value
+  if (!h) return
+  const list = pendingFiles.value.map((f) => `  ${f.status}: hooks/${f.path}`).join('\n')
+  const ok = await confirm({
+    title: 'Approve and publish the hooks',
+    message: `Publish this state of the hook files?\n\n${list}\n\nHooks run commands on the computer of every user who installs this plugin. Approve only if you read every change above and trust it.`,
+    confirmLabel: 'Approve and publish',
+  })
+  if (!ok) return
+  try {
+    hooks.value = await api.approveHooks(props.pluginName, h.digest)
+    emit('changed')
+  } catch (e: unknown) {
+    // 409: the files changed after this page loaded them. Show the new state,
+    // the admin has to review it again.
+    error.value = errStatus(e) === 409 ? `${errMsg(e)} — the review below is updated` : errMsg(e)
+    await load(true)
+  }
+}
+
+async function withdraw() {
+  const ok = await confirm({
+    title: 'Withdraw all hooks',
+    message: 'This removes every hook file from git now. Users stop running the hooks on their next plugin update. The files stay here and can be approved again.',
+    confirmLabel: 'Withdraw hooks',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    hooks.value = await api.withdrawHooks(props.pluginName)
+    emit('changed')
+  } catch (e: unknown) {
+    error.value = errMsg(e)
+    await load(true)
+  }
+}
+</script>
+
+<template>
+  <div class="hk">
+    <div class="hk-toolbar">
+      <span v-if="files.length" class="hk-toolbar__count">
+        {{ files.length }} file{{ files.length === 1 ? '' : 's' }}
+      </span>
+      <span v-if="hooks?.status === 'pending'" class="hk-badge hk-badge--pending">⏳ pending approval</span>
+      <span v-else-if="hooks?.status === 'approved'" class="hk-badge">published</span>
+      <span class="hk-spacer"></span>
+      <button
+        v-if="isAuthed && editing === null"
+        type="button"
+        class="hk-btn hk-btn--primary"
+        @click="startAdd"
+      >+ new hook file</button>
+      <button
+        v-if="isAdmin && hooks?.published"
+        type="button"
+        class="hk-btn hk-btn--danger"
+        @click="withdraw"
+      >withdraw all</button>
+    </div>
+
+    <p class="hk-warn">
+      hooks run commands on the computer of every user who installs this plugin.
+      the files are published in <code>hooks/</code> at the plugin root only after an admin
+      reviewed and approved them — also when an admin writes them.
+    </p>
+
+    <ErrorAlert :message="error" />
+
+    <form
+      v-if="editing !== null"
+      class="hk-block"
+      aria-label="hook file form"
+      @submit.prevent="save"
+    >
+      <header class="hk-block__title">{{ editing === '' ? 'new hook file' : `edit hooks/${editing}` }}</header>
+      <label class="hk-label" for="hook-path">path</label>
+      <input
+        id="hook-path"
+        v-model="form.path"
+        class="hk-input"
+        :disabled="editing !== ''"
+        placeholder="hooks.json or scripts/on-start.sh"
+        required
+      />
+      <p class="hk-hint">
+        relative to <code>hooks/</code>. <code>hooks.json</code> is the hook config; other files are the
+        scripts it runs (<code>${CLAUDE_PLUGIN_ROOT}/hooks/…</code>). text only; a file starting with
+        <code>#!</code> is published as executable.
+      </p>
+      <label class="hk-label" for="hook-content">content</label>
+      <textarea id="hook-content" v-model="form.content" class="hk-input hk-textarea" rows="18" spellcheck="false"></textarea>
+      <ErrorAlert :message="formError" />
+      <div class="hk-actions">
+        <button type="button" class="hk-btn" :disabled="saving" @click="cancelEdit">cancel</button>
+        <button type="submit" class="hk-btn hk-btn--primary" :disabled="saving">
+          {{ saving ? 'saving…' : 'save' }}
+        </button>
+      </div>
+    </form>
+
+    <p v-if="loading && !hooks" class="hk-hint">loading…</p>
+    <div v-else-if="files.length === 0" class="hk-empty">
+      <p class="hk-empty__line"><span class="hk-empty__prompt">$</span> no hooks yet</p>
+      <p class="hk-hint">
+        start with <code>hooks.json</code>, the claude code hook config. installing the plugin
+        turns the hooks on once an admin approved them.
+      </p>
+    </div>
+
+    <table v-else class="hk-table">
+      <thead>
+        <tr>
+          <th>path</th>
+          <th>state</th>
+          <th>size</th>
+          <th>updated</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="f in files" :key="f.path">
+          <td class="hk-table__path">
+            <code>hooks/{{ f.path }}</code>
+            <span v-if="f.executable" class="hk-exec" title="starts with #!: published with mode 0755">exec</span>
+          </td>
+          <td>
+            <span :class="['hk-badge', { 'hk-badge--pending': f.status !== 'approved' }]">{{ statusLabel[f.status] }}</span>
+          </td>
+          <td class="hk-table__muted">{{ fmtSize(f.sizeBytes) }}</td>
+          <td class="hk-table__muted">
+            {{ fmt(f.updatedAt) }}<template v-if="f.updatedByName"> · {{ f.updatedByName }}</template>
+          </td>
+          <td class="hk-table__act">
+            <button type="button" class="hk-btn" :aria-label="`view ${f.path}`" @click="toggleView(f)">
+              {{ viewing === f.path ? 'hide' : 'view' }}
+            </button>
+            <template v-if="isAuthed">
+              <button type="button" class="hk-btn" :aria-label="`edit ${f.path}`" @click="startEdit(f)">edit</button>
+              <button
+                v-if="f.status !== 'deleted'"
+                type="button"
+                class="hk-btn hk-btn--danger"
+                :aria-label="`delete ${f.path}`"
+                @click="remove(f)"
+              >delete</button>
+            </template>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div v-if="viewed" class="hk-block" aria-label="hook file content">
+      <header class="hk-block__title">hooks/{{ viewed.path }}</header>
+      <pre class="hk-pre">{{ viewed.content ?? viewed.approvedContent }}</pre>
+    </div>
+
+    <section v-if="pendingFiles.length" class="hk-block hk-review" aria-label="pending hook changes">
+      <header class="hk-block__title">pending changes — {{ pendingFiles.length }} file{{ pendingFiles.length === 1 ? '' : 's' }}</header>
+      <p class="hk-hint">
+        git keeps the published files until an admin approves. the diff shows the published text (−)
+        against the saved text (+).
+      </p>
+      <div v-for="f in pendingFiles" :key="f.path" class="hk-diff">
+        <p class="hk-diff__head"><code>hooks/{{ f.path }}</code> <span class="hk-badge hk-badge--pending">{{ f.status }}</span></p>
+        <DiffView :old-text="f.approvedContent ?? ''" :new-text="f.content ?? ''" mode="unified" />
+      </div>
+      <div class="hk-actions">
+        <button
+          v-if="isAdmin"
+          type="button"
+          class="hk-btn hk-btn--primary"
+          @click="approve"
+        >approve and publish</button>
+        <span v-else class="hk-hint">an admin must review and approve these changes.</span>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.hk-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.hk-toolbar__count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 0.08em;
+}
+.hk-spacer { flex: 1; }
+.hk-warn {
+  margin: 0 0 18px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-soft);
+  border-left: 2px solid var(--rust);
+  background: rgb(var(--rust-rgb) / 0.06);
+}
+.hk-btn {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 0;
+  padding: 6px 12px;
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-transform: lowercase;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.hk-btn::before { display: none; content: none; }
+.hk-btn:hover { background: transparent; color: var(--accent); border-color: var(--accent); transform: none; }
+.hk-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.hk-btn--primary { background: var(--accent); border-color: var(--accent); font-weight: 700; }
+.hk-btn--primary:hover { color: var(--bg); background: var(--text); border-color: var(--text); }
+.hk-btn--danger { color: var(--rust); border-color: rgb(var(--rust-rgb) / 0.5); }
+.hk-btn--danger:hover { color: var(--text); background: var(--rust); border-color: var(--rust); }
+.hk-badge {
+  display: inline-flex;
+  padding: 1px 7px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.hk-badge--pending { color: var(--accent-2); }
+.hk-exec {
+  margin-left: 6px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  border: 1px dashed var(--border);
+  padding: 0 5px;
+}
+.hk-block {
+  margin: 0 0 24px;
+  padding: 0 0 0 16px;
+  border-left: 2px solid var(--border);
+}
+.hk-block__title {
+  margin-bottom: 8px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.hk-review { border-left-color: var(--accent-2); }
+.hk-label {
+  display: block;
+  margin: 14px 0 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--text-soft);
+}
+.hk-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 0;
+  padding: 8px 12px;
+  font-family: var(--mono);
+  font-size: 13px;
+  outline: none;
+}
+.hk-input:focus { border-color: var(--accent); }
+.hk-textarea { resize: vertical; line-height: 1.5; tab-size: 2; }
+.hk-hint {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.hk-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 14px;
+}
+.hk-empty { margin: 12px 0 24px; }
+.hk-empty__line { margin: 0; font-family: var(--mono); font-size: 13px; color: var(--text-soft); }
+.hk-empty__prompt { color: var(--accent); margin-right: 6px; }
+.hk-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0 0 24px;
+  font-size: 12.5px;
+}
+.hk-table th {
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.hk-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.hk-table__path code { font-size: 12.5px; word-break: break-all; }
+.hk-table__muted { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.hk-table__act { white-space: nowrap; text-align: right; }
+.hk-table__act .hk-btn + .hk-btn { margin-left: 4px; }
+.hk-pre {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 480px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+}
+.hk-diff { margin: 14px 0 0; }
+.hk-diff__head { margin: 0 0 6px; font-size: 12.5px; }
+@media (max-width: 640px) {
+  .hk-table th:nth-child(3), .hk-table td:nth-child(3),
+  .hk-table th:nth-child(4), .hk-table td:nth-child(4) { display: none; }
+  .hk-table__act { white-space: normal; }
+}
+</style>
