@@ -16,7 +16,7 @@ func TestBuildHooksAuditPromptMessage(t *testing.T) {
 		{Path: "z.sh", Content: "echo z"},
 		{Path: hooksConfigPath, Content: testHooksJSON},
 		{Path: "a.sh", Content: strings.Repeat("x", 20000) + "TAIL"},
-	})
+	}, "{}")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,14 +29,14 @@ func TestBuildHooksAuditPromptMessage(t *testing.T) {
 		t.Error("long script was truncated")
 	}
 
-	msg, err = buildHooksAuditPromptMessage("p", []hookAuditFile{{Path: "x.sh", Content: "echo"}})
+	msg, err = buildHooksAuditPromptMessage("p", []hookAuditFile{{Path: "x.sh", Content: "echo"}}, "{}")
 	if err != nil || !strings.Contains(msg, "no hooks/hooks.json") {
 		t.Errorf("missing config not stated: %v\n%s", err, msg)
 	}
 
 	if _, err := buildHooksAuditPromptMessage("p", []hookAuditFile{
 		{Path: "big.sh", Content: strings.Repeat("x", maxHookAuditBytes+1)},
-	}); err == nil {
+	}, "{}"); err == nil {
 		t.Error("oversized bundle must fail the scan, not pass part of it")
 	}
 }

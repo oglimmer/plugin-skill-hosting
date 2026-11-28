@@ -4,7 +4,7 @@ const { origin, exampleToken } = useApiExamples()
 
 const tools = [
   { name: 'list_plugins', desc: 'List all active plugins (name, description, version, owner, updatedAt).', mode: 'read' },
-  { name: 'get_plugin', desc: "Read a plugin's metadata, the lists of its skills and agents (names + descriptions, no bodies), its MCP servers (name, type, url, approval status), and a summary of its hook files.", mode: 'read' },
+  { name: 'get_plugin', desc: "Read a plugin's metadata, the lists of its skills and agents (names + descriptions, no bodies), its MCP servers (name, type, url, approval status), and a summary of its hook files. userConfig is the saved value; userConfigPendingHooksReview is true while plugin.json still carries the userConfig approved with the hooks.", mode: 'read' },
   { name: 'get_skill', desc: "Read a skill's description, SKILL.md body, and the list of its supporting files.", mode: 'read' },
   { name: 'create_skill', desc: 'Add a new skill to a plugin. Bumps the plugin version and rewrites the git repo.', mode: 'write' },
   { name: 'update_skill', desc: "Replace a skill's description and body. Bumps the plugin version.", mode: 'write' },
@@ -18,9 +18,9 @@ const tools = [
   { name: 'create_mcp_server', desc: 'Add a remote MCP server (http or sse, https URL) to a plugin. Unless you are an admin it stays pending and reaches .mcp.json only after an admin approves it in the web UI.', mode: 'write' },
   { name: 'update_mcp_server', desc: "Replace an MCP server's url, and optionally its type and description. A non-admin's type/url change waits for admin approval; .mcp.json keeps the approved values meanwhile.", mode: 'write' },
   { name: 'delete_mcp_server', desc: 'Permanently remove an MCP server from a plugin (plugin owner, admin, or its creator). Bumps the plugin version.', mode: 'write' },
-  { name: 'get_hooks', desc: "List a plugin's hook files (its hooks/ folder; hooks.json is the hook config) and whether they are published or wait for approval.", mode: 'read' },
+  { name: 'get_hooks', desc: "List a plugin's hook files (its hooks/ folder; hooks.json is the hook config) and whether they are published or wait for approval. userConfig ({status, approved, live}, JSON text) shows the plugin settings, which are reviewed with the hooks.", mode: 'read' },
   { name: 'get_hook_file', desc: 'Read one hook file: the live text, and the published text when it differs.', mode: 'read' },
-  { name: 'upsert_hook_file', desc: 'Create or replace a hook file (text only). Always pending, also for an admin: hooks are published only after an admin approves them in the web UI.', mode: 'write' },
+  { name: 'upsert_hook_file', desc: 'Create or replace a hook file (text only). Always pending, also for an admin: hooks are published only after an admin approves them in the web UI. A hook may only run and import files of hooks/ (${CLAUDE_PLUGIN_ROOT}/hooks/<file>, relative imports inside hooks/).', mode: 'write' },
   { name: 'delete_hook_file', desc: 'Remove a hook file. A published file stays in git until an admin approves the removal.', mode: 'write' },
 ]
 </script>
@@ -78,6 +78,18 @@ const tools = [
       and <code>get_plugin</code> skill lists, and <code>get_skill</code> /
       <code>get_skill_file</code> return "not found" for it — only the web UI shows it
       (flagged locked, read-only).
+    </p>
+
+    <p class="muted">
+      <strong>Unchecked changes are readable only by their author.</strong> When the
+      <a href="#audit">publish gate</a> is on, the content of a skill or agent whose
+      change waits for the security check (or is held) is readable over MCP only by
+      the user who made that change and by admins. For everyone else
+      <code>get_skill</code>, <code>list_skill_files</code>, <code>get_skill_file</code>
+      and <code>get_agent</code> return an error saying the change is waiting for the
+      security check, and <code>get_plugin</code> lists the item without its
+      description, marked <code>"pendingCheck": true</code>. Write tools keep working
+      for everyone.
     </p>
 
     <p class="muted">

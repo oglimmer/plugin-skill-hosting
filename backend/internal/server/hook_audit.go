@@ -71,19 +71,25 @@ func publishedHookFiles(files []HookFile) []hookAuditFile {
 	return out
 }
 
-// bundleDigest is hooksDigest of a plain file list (no deleted entries).
-func bundleDigest(files []hookAuditFile) string {
+// bundleDigest is hooksBundleDigest of a plain file list (no deleted
+// entries) and the userConfig published with it.
+func bundleDigest(files []hookAuditFile, userConfig string) string {
+	return hooksBundleDigest(hookFilesOf(files), userConfig)
+}
+
+func hookFilesOf(files []hookAuditFile) []HookFile {
 	hf := make([]HookFile, len(files))
 	for i := range files {
 		c := files[i].Content
 		hf[i] = HookFile{Path: files[i].Path, Content: &c}
 	}
-	return hooksDigest(hf)
+	return hf
 }
 
-// buildHooksAuditPromptMessage lists hooks.json first, then every script,
-// each in full. It returns an error when the bundle is too large to send.
-func buildHooksAuditPromptMessage(pluginName string, files []hookAuditFile) (string, error) {
+// buildHooksAuditPromptMessage lists the plugin's userConfig (the values
+// hooks and mod modules receive), then hooks.json, then every script, each in
+// full. It returns an error when the bundle is too large to send.
+func buildHooksAuditPromptMessage(pluginName string, files []hookAuditFile, userConfig string) (string, error) {
 	sorted := append([]hookAuditFile(nil), files...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if (sorted[i].Path == hooksConfigPath) != (sorted[j].Path == hooksConfigPath) {
@@ -91,7 +97,7 @@ func buildHooksAuditPromptMessage(pluginName string, files []hookAuditFile) (str
 		}
 		return sorted[i].Path < sorted[j].Path
 	})
-	total := 0
+	total := len(userConfig)
 	for _, f := range sorted {
 		total += len(f.Content)
 	}
@@ -99,7 +105,9 @@ func buildHooksAuditPromptMessage(pluginName string, files []hookAuditFile) (str
 		return "", fmt.Errorf("hook files too large to scan in full (%d bytes, limit %d)", total, maxHookAuditBytes)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Plugin: %s\nHook files (paths relative to the plugin root; ${CLAUDE_PLUGIN_ROOT} is the plugin root):\n", pluginName)
+	fmt.Fprintf(&sb, "Plugin: %s\n", pluginName)
+	fmt.Fprintf(&sb, "\nPlugin settings (plugin.json userConfig, published together with these hooks; hooks get each value as $CLAUDE_PLUGIN_OPTION_<KEY> or ${user_config.KEY} in exec-form args, a mod module as its options; a default is the value when the user sets none):\n```\n%s\n```\n\n", userConfig)
+	sb.WriteString("Hook files (paths relative to the plugin root; ${CLAUDE_PLUGIN_ROOT} is the plugin root):\n")
 	if len(sorted) == 0 || sorted[0].Path != hooksConfigPath {
 		sb.WriteString("\n(no hooks/hooks.json: no hook is configured)\n")
 	}
@@ -111,7 +119,7 @@ func buildHooksAuditPromptMessage(pluginName string, files []hookAuditFile) (str
 
 // auditHookBundle asks the model for a verdict on files. Any failure is in
 // the result's Error, never a clean score.
-func (a *App) auditHookBundle(ctx context.Context, pluginID, pluginName string, files []hookAuditFile) AuditResult {
+func (a *App) auditHookBundle(ctx context.Context, pluginID, pluginName string, files []hookAuditFile, userConfig string) AuditResult {
 	res := AuditResult{
 		Kind:       auditKindHooks,
 		PluginID:   pluginID,
@@ -120,9 +128,9 @@ func (a *App) auditHookBundle(ctx context.Context, pluginID, pluginName string, 
 		RiskLevel:  "low",
 		Categories: []string{},
 		Findings:   []skillvalidation.AuditFinding{},
-		Digest:     bundleDigest(files),
+		Digest:     bundleDigest(files, userConfig),
 	}
-	msg, err := buildHooksAuditPromptMessage(pluginName, files)
+	msg, err := buildHooksAuditPromptMessage(pluginName, files, userConfig)
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -319,15 +327,20 @@ func (a *App) runLiveHookAudit(ctx context.Context, pluginID string) {
 	if len(live) == 0 {
 		return
 	}
+	uc, err := loadHooksUserConfig(ctx, a.DB, p.ID)
+	if err != nil {
+		log.Printf("ERROR: hooks audit: load userConfig of %q: %v", p.Name, err)
+		return
+	}
 	scope := hookAuditScopePending
-	if !hasPendingHook(files) {
+	if !hooksBundlePending(files, uc) {
 		scope = hookAuditScopePublished
 	}
-	res := a.auditHookBundle(ctx, p.ID, p.Name, live)
+	res := a.auditHookBundle(ctx, p.ID, p.Name, live, uc.Live)
 	res.Scope = scope
 	// The verdict belongs to the state the approve call names: the live
-	// digest, which also counts deleted files.
-	digest := hooksDigest(files)
+	// digest, which also counts deleted files and the live userConfig.
+	digest := hooksBundleDigest(files, uc.Live)
 	res.Digest = digest
 	if err := a.storeHookAuditResult(ctx, digest, scope, res); err != nil {
 		log.Printf("ERROR: hooks audit: store result for %q: %v", p.Name, err)
@@ -366,8 +379,16 @@ func (a *App) auditPublishedHooks(ctx context.Context, trigger string) []AuditRe
 		if len(published) == 0 {
 			continue
 		}
-		digest := bundleDigest(published)
-		res := a.auditHookBundle(ctx, p.ID, p.Name, published)
+		uc, err := loadHooksUserConfig(ctx, a.DB, p.ID)
+		if err != nil {
+			log.Printf("ERROR: hooks audit (%s): load userConfig of %q: %v", trigger, p.Name, err)
+			continue
+		}
+		// The published state: the approved files with the userConfig
+		// plugin.json carries next to them.
+		pubUC := uc.published(files)
+		digest := bundleDigest(published, pubUC)
+		res := a.auditHookBundle(ctx, p.ID, p.Name, published, pubUC)
 		res.Scope = hookAuditScopePublished
 		if err := a.storeHookAuditResult(ctx, digest, hookAuditScopePublished, res); err != nil {
 			log.Printf("ERROR: hooks audit (%s): store result for %q: %v", trigger, p.Name, err)
@@ -412,14 +433,24 @@ func (a *App) autoWithdrawHooks(ctx context.Context, plugin *Plugin, digest, not
 	if err != nil {
 		return false, err
 	}
-	if bundleDigest(publishedHookFiles(files)) != digest {
+	uc, err := loadHooksUserConfig(ctx, tx, plugin.ID)
+	if err != nil {
+		return false, err
+	}
+	published := publishedHookFiles(files)
+	if bundleDigest(published, uc.published(files)) != digest {
 		return false, nil // git changed since the scan; the next sweep decides
 	}
+	// Versions approved before the userConfig was part of the digest name
+	// the files alone. The newest approve of either digest decides, so an
+	// override recorded then still holds, and a later approve without
+	// override of the same files is not shadowed by it.
+	legacy := hooksDigest(hookFilesOf(published))
 	var override bool
 	err = tx.QueryRowContext(ctx, `
 		SELECT audit_override FROM hook_versions
-		WHERE plugin_id = $1 AND action = 'approve' AND digest = $2
-		ORDER BY seq DESC LIMIT 1`, plugin.ID, digest).Scan(&override)
+		WHERE plugin_id = $1 AND action = 'approve' AND digest IN ($2, $3)
+		ORDER BY seq DESC LIMIT 1`, plugin.ID, digest, legacy).Scan(&override)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}

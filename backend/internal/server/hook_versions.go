@@ -18,7 +18,9 @@ import (
 // (approve, withdraw, automatic withdraw by the scan). An approve version
 // keeps a copy of the published files, so it can be viewed and restored. A
 // restore only changes the live files: it is a pending change like any write
-// and needs an approval to reach git again.
+// and needs an approval to reach git again. A version does not keep the
+// userConfig (its digest covers it, so the history names the exact state); a
+// restore leaves the live userConfig as it is.
 
 const (
 	hookVersionApprove      = "approve"
@@ -50,15 +52,20 @@ type HookVersionFile struct {
 }
 
 // clearHookApprovals takes every file out of git: removed files go, the
-// rest keeps its live text and shows as pending.
+// rest keeps its live text and shows as pending. The userConfig snapshot goes
+// too: with no hooks published, plugin.json carries the live userConfig, and
+// the next approve snapshots whatever the admin then reviews.
 func clearHookApprovals(ctx context.Context, tx *sql.Tx, pluginID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM hook_files WHERE plugin_id = $1 AND content IS NULL`, pluginID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE hook_files SET approved_content = NULL, approved_at = NULL, approved_by = NULL
 		WHERE plugin_id = $1
-	`, pluginID)
+	`, pluginID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE plugins SET hooks_approved_user_config = NULL WHERE id = $1`, pluginID)
 	return err
 }
 
@@ -168,6 +175,11 @@ func (a *App) restoreHookVersion(ctx context.Context, plugin *Plugin, seq int, u
 		if err := validateHookFileContent(f.Path, f.Content); err != nil {
 			return false, &hookLimitError{fmt.Sprintf("version %d: %s: %v", seq, f.Path, err)}
 		}
+		// A version approved before the outside-hooks/ rule may break it;
+		// restoring it would only produce a bundle that cannot be approved.
+		if err := checkHookFileRefs(f.Path, f.Content); err != nil {
+			return false, &hookLimitError{fmt.Sprintf("version %d: %v", seq, err)}
+		}
 	}
 
 	tx, err := a.DB.BeginTx(ctx, nil)
@@ -182,7 +194,11 @@ func (a *App) restoreHookVersion(ctx context.Context, plugin *Plugin, seq int, u
 	if err != nil {
 		return false, err
 	}
-	wasPending := hasPendingHook(files)
+	uc, err := loadHooksUserConfig(ctx, tx, plugin.ID)
+	if err != nil {
+		return false, err
+	}
+	wasPending := hooksBundlePending(files, uc)
 	keep := map[string]bool{}
 	for _, f := range v.Files {
 		keep[f.Path] = true
@@ -216,7 +232,7 @@ func (a *App) restoreHookVersion(ctx context.Context, plugin *Plugin, seq int, u
 	if err != nil {
 		return false, err
 	}
-	nowPending := hasPendingHook(after)
+	nowPending := hooksBundlePending(after, uc)
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}

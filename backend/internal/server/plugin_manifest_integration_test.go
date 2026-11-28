@@ -210,7 +210,7 @@ func TestUpdatePluginMetaStale_Integration(t *testing.T) {
 	if _, err := pool.Exec(`UPDATE plugins SET version = '5.0.0', keywords = '["fresh"]' WHERE id = $1`, stale.ID); err != nil {
 		t.Fatal(err)
 	}
-	updated, err := app.updatePluginMeta(context.Background(), stale, func(cur *Plugin) pluginMeta {
+	updated, err := app.updatePluginMeta(context.Background(), stale, nil, func(cur *Plugin) pluginMeta {
 		m := metaOf(cur)
 		m.License = "MIT"
 		return m

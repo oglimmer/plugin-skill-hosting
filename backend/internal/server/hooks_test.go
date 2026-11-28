@@ -134,18 +134,18 @@ func TestHookStatusAndDigest(t *testing.T) {
 }
 
 func TestBuildPluginHooksStatus(t *testing.T) {
-	if h := buildPluginHooks(nil); h.Status != hooksStatusNone || h.Published {
+	if h := buildPluginHooks(nil, noUC); h.Status != hooksStatusNone || h.Published {
 		t.Errorf("empty: %+v", h)
 	}
 	ok := HookFile{Path: "a", Content: strp("x"), approved: strp("x"), Status: hookFileStatusApproved}
-	if h := buildPluginHooks([]HookFile{ok}); h.Status != hooksStatusApproved || !h.Published {
+	if h := buildPluginHooks([]HookFile{ok}, noUC); h.Status != hooksStatusApproved || !h.Published {
 		t.Errorf("approved: %+v", h)
 	}
 	added := HookFile{Path: "b", Content: strp("x"), Status: hookFileStatusAdded}
-	if h := buildPluginHooks([]HookFile{ok, added}); h.Status != hooksStatusPending {
+	if h := buildPluginHooks([]HookFile{ok, added}, noUC); h.Status != hooksStatusPending {
 		t.Errorf("pending: %+v", h)
 	}
-	if h := buildPluginHooks([]HookFile{added}); h.Published {
+	if h := buildPluginHooks([]HookFile{added}, noUC); h.Published {
 		t.Errorf("never approved counts as published: %+v", h)
 	}
 }
@@ -209,7 +209,7 @@ func TestMissingHookModules(t *testing.T) {
 	if got := missingHookModules(files); len(got) != 1 {
 		t.Fatalf("deleted module: missing = %v, want one", got)
 	}
-	h := buildPluginHooks(files)
+	h := buildPluginHooks(files, noUC)
 	if len(h.Modules) != 1 || len(h.MissingModules) != 1 {
 		t.Errorf("summary modules=%v missing=%v", h.Modules, h.MissingModules)
 	}
@@ -233,3 +233,6 @@ func TestShellUserConfigOnlyOnWrite(t *testing.T) {
 		t.Errorf("a script is not hooks.json: %v", err)
 	}
 }
+
+// noUC is a plugin without userConfig options that never had hooks approved.
+var noUC = hooksUserConfig{Live: "{}"}

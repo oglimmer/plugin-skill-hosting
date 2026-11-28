@@ -42,6 +42,10 @@ export interface Plugin {
   // The manifest's userConfig: the settings Claude Code asks the user for
   // when they enable the plugin, in the order it asks. {} when none.
   userConfig: UserConfig
+  // True when the plugin has approved hooks and userConfig (the saved value)
+  // differs from the userConfig approved with them: plugin.json keeps the
+  // approved one until an admin approves the hooks again.
+  userConfigPendingHooksReview?: boolean
   // A mod's type declarations: a hook file such as './hooks/band/types.d.ts'
   // ('' when unset). plugin.json names it only once that file is published.
   types: string
@@ -139,6 +143,15 @@ export interface UserConfigOption {
 
 export type UserConfig = Record<string, UserConfigOption>
 
+// The plugin's userConfig as part of the reviewed hooks bundle. approved and
+// live are JSON text (option order as stored); approved is null while no
+// hooks are published. changed: an approve publishes a different userConfig.
+export interface HooksUserConfigState {
+  status: 'unchanged' | 'changed'
+  approved: string | null
+  live: string | null
+}
+
 export interface PluginHooks {
   status: HooksStatus
   // Names the live state; approve must send it back.
@@ -150,6 +163,8 @@ export interface PluginHooks {
   // them that are not hook files (then approve is refused).
   modules?: string[]
   missingModules?: string[]
+  // Set when the plugin has hook files: userConfig is reviewed with them.
+  userConfig?: HooksUserConfigState
   // Security scan: the newest verdict for exactly `digest` (absent when that
   // state was never scanned). auditRequired: approve needs a clean verdict
   // unless the admin overrides. auditRunning: a scan is waiting or running.
@@ -219,6 +234,7 @@ export interface Agent {
   auditPending?: boolean
   auditPendingAt?: string
   auditPendingError?: string
+  auditPendingToken?: string
 }
 
 // AgentInput is the create/update payload. On update, a field left out keeps
@@ -261,10 +277,13 @@ export interface Skill {
   // security check yet, so it is saved but not published: git still serves the
   // last published version. A non-empty `auditPendingError` means the check
   // itself failed and the change is held until a retry passes or an admin
-  // approves it.
+  // approves it. `auditPendingToken` is present exactly when `auditPending`
+  // is; it names the pending content and changes with every edit. An admin's
+  // "publish unchecked" sends it back so the server approves only that content.
   auditPending?: boolean
   auditPendingAt?: string
   auditPendingError?: string
+  auditPendingToken?: string
 }
 
 export interface SkillVersion {

@@ -53,6 +53,8 @@ type updatePluginReq struct {
 const pluginSelectColumns = `p.id, p.owner_id, u.username, p.name, p.description, p.version,
 		       p.author_name, p.author_email, p.homepage, p.license,
 		       p.display_name, p.author_url, p.keywords, p.user_config, p.types_path,
+		       p.hooks_approved_user_config,
+		       EXISTS (SELECT 1 FROM hook_files h WHERE h.plugin_id = p.id AND h.approved_content IS NOT NULL),
 		       p.created_at, p.updated_at,
 		       p.deleted_at, p.deleted_by, du.username`
 
@@ -76,18 +78,24 @@ func (a *App) queryPlugins(ctx context.Context, where string, args ...interface{
 		var deletedAt sql.NullTime
 		var deletedBy, deletedByName sql.NullString
 		var keywords, userConfig string
+		var approvedUserConfig sql.NullString
+		var hooksArePublished bool
 		if err := rows.Scan(&p.ID, &p.OwnerID, &p.OwnerName, &p.Name, &p.Description, &p.Version,
 			&p.AuthorName, &p.AuthorEmail, &p.Homepage, &p.License,
 			&p.DisplayName, &p.AuthorURL, &keywords, &userConfig, &p.TypesPath,
+			&approvedUserConfig, &hooksArePublished,
 			&p.CreatedAt, &p.UpdatedAt,
 			&deletedAt, &deletedBy, &deletedByName); err != nil {
 			return nil, err
 		}
 		p.Keywords = parseKeywords(keywords)
-		p.UserConfig = json.RawMessage(userConfig)
-		if !json.Valid(p.UserConfig) {
-			p.UserConfig = json.RawMessage("{}")
+		p.UserConfig = json.RawMessage(storedUserConfig(userConfig))
+		if approvedUserConfig.Valid {
+			s := storedUserConfig(approvedUserConfig.String)
+			p.hooksApprovedUserConfig = &s
 		}
+		p.UserConfigPendingHooksReview = hooksArePublished && p.hooksApprovedUserConfig != nil &&
+			*p.hooksApprovedUserConfig != string(p.UserConfig)
 		if deletedAt.Valid {
 			t := deletedAt.Time
 			p.DeletedAt = &t
@@ -318,7 +326,7 @@ func (a *App) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	updated, err := a.updatePluginMeta(r.Context(), p, req.toMeta)
+	updated, err := a.updatePluginMeta(r.Context(), p, user, req.toMeta)
 	var bad *badRequestError
 	if errors.As(err, &bad) {
 		writeErr(w, http.StatusBadRequest, bad.msg)
@@ -463,8 +471,12 @@ func (e *badRequestError) Error() string { return e.msg }
 // edit is never overwritten with stale values. The version is bumped only
 // when the published plugin.json changes (Claude Code only updates an
 // installed plugin when its version changes): minor for a userConfig change,
-// which asks users for new settings, else patch. Shared by REST and MCP.
-func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, merge func(cur *Plugin) pluginMeta) (*Plugin, error) {
+// which asks users for new settings, else patch. A userConfig change on a
+// plugin with published hooks is saved but not published: it waits for the
+// hooks review (hooks_user_config.go), so it bumps nothing now; the approve's
+// bump covers it. by is the caller, named in the admins' alert. Shared by
+// REST and MCP.
+func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, by *User, merge func(cur *Plugin) pluginMeta) (*Plugin, error) {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -491,6 +503,10 @@ func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, merge func(cur *P
 		return nil, err
 	}
 	kind, changed := a.metaBumpKind(cur, &m, hookFiles)
+	ucBefore := hooksUserConfigOf(cur)
+	ucAfter := hooksUserConfig{Live: m.UserConfig, Approved: ucBefore.Approved}
+	ucChanged := len(hookFiles) > 0 && ucAfter.Live != ucBefore.Live
+	becamePending := !hooksBundlePending(hookFiles, ucBefore) && hooksBundlePending(hookFiles, ucAfter)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE plugins
 		   SET description = $1,
@@ -518,6 +534,14 @@ func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, merge func(cur *P
 	}
 	if err := a.materializePluginDetached(updated); err != nil {
 		return nil, fmt.Errorf("git materialize: %w", err)
+	}
+	// The userConfig is part of the hooks bundle: a change is a new state to
+	// scan and, once it waits for approval, to alert the admins about.
+	if ucChanged {
+		if becamePending && by != nil {
+			a.alertHooksPending(updated, by, "(plugin settings: userConfig)")
+		}
+		a.hookAuditOnChange(updated.ID)
 	}
 	return updated, nil
 }

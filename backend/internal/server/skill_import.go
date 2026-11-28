@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -102,7 +103,7 @@ func extractExtraFrontmatter(lines []string) string {
 		indent := len(line) - len(trimmed)
 		if indent == 0 && trimmed != "" {
 			if idx := strings.Index(trimmed, ":"); idx > 0 {
-				key := strings.TrimSpace(trimmed[:idx])
+				key := frontmatterKey(trimmed[:idx])
 				switch key {
 				case "name", "description":
 					include = false
@@ -167,7 +168,7 @@ func parseFrontmatterFields(lines []string) map[string]string {
 				continue
 			}
 			flush()
-			key := strings.TrimSpace(trimmed[:idx])
+			key := frontmatterKey(trimmed[:idx])
 			val := strings.TrimSpace(trimmed[idx+1:])
 			curKey = key
 			switch {
@@ -177,7 +178,7 @@ func parseFrontmatterFields(lines []string) map[string]string {
 				curStyle = '|'
 			default:
 				curStyle = 0
-				fields[key] = strings.Trim(val, `"'`)
+				fields[key] = unquoteYAMLValue(val)
 			}
 			continue
 		}
@@ -189,6 +190,61 @@ func parseFrontmatterFields(lines []string) map[string]string {
 	}
 	flush()
 	return fields
+}
+
+// frontmatterKey returns the key text before a top-level colon, without
+// surrounding whitespace or quotes ("description": and description: name the
+// same key).
+func frontmatterKey(raw string) string {
+	key := strings.TrimSpace(raw)
+	if len(key) >= 2 && (key[0] == '"' || key[0] == '\'') && key[len(key)-1] == key[0] {
+		key = key[1 : len(key)-1]
+	}
+	return key
+}
+
+// unquoteYAMLValue reads a single-line YAML scalar as written after "key:".
+// Quoted values are unquoted with YAML's rules, so `"Use when: \"x\""` yields
+// `Use when: "x"` rather than keeping the quotes or the escapes (which would
+// then be escaped a second time when SKILL.md is rendered). Anything after the
+// closing quote, such as a trailing comment, is dropped. Plain values are kept
+// as written: the marketplace stores the text the author meant, and renders it
+// quoted where YAML needs that.
+func unquoteYAMLValue(val string) string {
+	if val == "" {
+		return val
+	}
+	switch val[0] {
+	case '"':
+		for i := 1; i < len(val); i++ {
+			switch val[i] {
+			case '\\':
+				i++ // skip the escaped character
+			case '"':
+				inner := val[1:i]
+				// YAML's double-quoted escapes agree with Go's for the common
+				// cases (\" \\ \n \t \xNN \uNNNN \UNNNNNNNN). For the rare
+				// YAML-only ones (\/, \e, \N, \_, …) fall back to the raw text.
+				if u, err := strconv.Unquote(`"` + inner + `"`); err == nil {
+					return u
+				}
+				return inner
+			}
+		}
+	case '\'':
+		for i := 1; i < len(val); i++ {
+			if val[i] != '\'' {
+				continue
+			}
+			if i+1 < len(val) && val[i+1] == '\'' {
+				i++ // '' is an escaped single quote
+				continue
+			}
+			return strings.ReplaceAll(val[1:i], "''", "'")
+		}
+	}
+	// Unterminated quote or a plain scalar: keep the text as written.
+	return val
 }
 
 // joinFolded implements YAML's ">" semantics narrowly: blank lines between
@@ -312,6 +368,12 @@ func extractSkillZip(buf []byte) (*parsedSkillImport, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Same rules as the REST write path: above all, no "hooks" key, which
+	// would run commands on members' machines without the hooks review.
+	extra, err = validateSkillExtraFrontmatter(extra)
+	if err != nil {
+		return nil, err
+	}
 
 	out := &parsedSkillImport{
 		Name:             strings.ToLower(strings.TrimSpace(name)),
@@ -357,7 +419,7 @@ func extractSkillZip(buf []byte) (*parsedSkillImport, error) {
 		out.Files = append(out.Files, parsedSkillFile{
 			Path:     validated,
 			Data:     data,
-			IsBinary: !utf8.Valid(data),
+			IsBinary: !isTextContent(data),
 		})
 	}
 	return out, nil

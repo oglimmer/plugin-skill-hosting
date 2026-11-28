@@ -23,6 +23,8 @@ import Endpoint from '../Endpoint.vue'
         <li><strong>Text only</strong> — UTF-8 without NUL bytes, at most 512 KB per file, 2 MB and 50 files per plugin. A file that starts with <code>#!</code> is published with mode <code>0755</code>.</li>
         <li><strong>hooks.json</strong> — a JSON object with <code>hooks</code> (event name → array of <code>{"matcher", "hooks": [...]}</code>) and an optional <code>description</code>. Each hook needs a <code>type</code>: <code>command</code> (with <code>command</code>), <code>prompt</code> or <code>agent</code> (with <code>prompt</code>), or <code>http</code> (with an https <code>url</code>).</li>
         <li><strong>Paths</strong> — relative to <code>hooks/</code>, segments of <code>A-Z a-z 0-9 _ . -</code>, at most 6 deep.</li>
+        <li><strong>Only files of hooks/</strong> — every <code>${CLAUDE_PLUGIN_ROOT}</code>, <code>$CLAUDE_PLUGIN_ROOT</code> or <code>process.env.CLAUDE_PLUGIN_ROOT</code> in any hook file must continue with <code>/hooks/&lt;file&gt;</code>, without a <code>..</code> segment; a bare reference (an argument, <code>cd "$CLAUDE_PLUGIN_ROOT"</code>) is refused. In <code>.js</code>/<code>.ts</code> files a relative <code>import</code>, <code>export … from</code>, <code>import('…')</code> or <code>require('…')</code> must stay inside <code>hooks/</code>; absolute paths and <code>file:</code> URLs are refused, packages and <code>node:</code> builtins are allowed. Checked on every write and restore (<code>400</code>) and at approve (<code>409</code>), with the file, line and reference in the message.</li>
+        <li><strong>userConfig is part of the bundle</strong> — a hook can run the plugin's settings, so while hooks are published <code>plugin.json</code> carries the <code>userConfig</code> approved with them. A userConfig change (<code>PUT /api/plugins/{name}</code>) is saved but keeps the hooks <code>pending</code> until an admin approves again; the <code>digest</code> covers it.</li>
         <li><strong>Version</strong> — bumped only on approve and withdraw: <strong>major</strong> when hooks are first published or withdrawn, <strong>minor</strong> for any other approved change.</li>
         <li><strong>Security scan</strong> — the audit model reads all hook files in full. The GET returns the verdict for the current <code>digest</code> in <code>audit</code> (absent when not scanned), plus <code>auditRequired</code>, <code>auditRunning</code> and <code>auditThreshold</code>. With <code>auditRequired</code>, approve needs a clean verdict, else <code>override: true</code>. A flagged verdict always needs the override. The scheduled sweep withdraws a flagged published bundle, unless an admin approved that state with an override.</li>
         <li><strong>History</strong> — each approve and withdraw is a version. A restore copies a version into the saved files; it is pending like any write.</li>
@@ -39,6 +41,11 @@ import Endpoint from '../Endpoint.vue'
   "status":    "pending",     // none | approved | pending
   "digest":    "9f2c…",       // names the live state; send it to approve
   "published": true,          // git holds hook files now
+  "userConfig": {             // set when the plugin has hook files
+    "status":   "changed",    // unchanged | changed
+    "approved": "{\"cmd\":{…}}", // JSON text published with the hooks; null when none are
+    "live":     "{\"cmd\":{…}}"  // the saved userConfig (JSON text)
+  },
   "files": [
     {
       "path":            "on-start.sh",
@@ -56,7 +63,9 @@ import Endpoint from '../Endpoint.vue'
 }</pre>
         <p>
           <code>GET /api/plugins/{name}</code> includes a summary as
-          <code>hooks: {"status", "files"}</code> when the plugin has hook files.
+          <code>hooks: {"status", "files"}</code> when the plugin has hook files. Its
+          <code>userConfig</code> is the saved value; <code>userConfigPendingHooksReview: true</code>
+          says that <code>plugin.json</code> still carries the userConfig approved with the hooks.
         </p>
       </template>
     </Endpoint>
@@ -74,7 +83,7 @@ import Endpoint from '../Endpoint.vue'
       </template>
       <template #errors>
         <ul class="dev-list">
-          <li><code>400</code> — invalid path, not text, too large, or an invalid <code>hooks.json</code></li>
+          <li><code>400</code> — invalid path, not text, too large, an invalid <code>hooks.json</code>, or a reference to a file outside <code>hooks/</code></li>
           <li><code>404</code> — plugin not found</li>
         </ul>
       </template>
@@ -111,7 +120,7 @@ import Endpoint from '../Endpoint.vue'
         <ul class="dev-list">
           <li><code>400</code> — no digest</li>
           <li><code>403</code> — caller is not an admin</li>
-          <li><code>409</code> — the files changed since that GET, nothing is pending, or the scan blocks it and <code>override</code> is not set</li>
+          <li><code>409</code> — the files or the userConfig changed since that GET, nothing is pending, a hook file references a file outside <code>hooks/</code>, or the scan blocks it and <code>override</code> is not set</li>
         </ul>
       </template>
     </Endpoint>

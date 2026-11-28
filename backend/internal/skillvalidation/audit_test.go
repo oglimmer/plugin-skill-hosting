@@ -1,6 +1,9 @@
 package skillvalidation
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseAudit_Clean(t *testing.T) {
 	in := `{"riskScore":0,"riskLevel":"low","categories":[],"summary":"benign","findings":[]}`
@@ -25,20 +28,70 @@ func TestParseAudit_RecomputesLevelFromScore(t *testing.T) {
 	}
 }
 
-func TestParseAudit_ClampsScore(t *testing.T) {
+// A verdict releases the audit gate, so anything but a present, in-range,
+// numeric score in a single JSON object must fail (fail closed) instead of
+// reading as score 0.
+func TestParseAudit_RejectsMissingOrInvalidScore(t *testing.T) {
+	for _, in := range []string{
+		`{}`,
+		`{"summary":"x"}`,
+		`{"risk_score":95}`,
+		`{"riskScore":null}`,
+		`{"riskScore":"low"}`,
+		`{"riskScore":"0"}`,
+		`{"riskScore":true}`,
+		`{"riskScore":150,"findings":[]}`,
+		`{"riskScore":-7,"findings":[]}`,
+		// Two objects in one reply: which one is the verdict is a guess.
+		`{"riskScore":95,"summary":"bad"} {"riskScore":0,"summary":"clean"}`,
+		`{"riskScore":0,"summary":"clean"}` + "\n" + `{"riskScore":95}`,
+		// Text around the object.
+		`{"riskScore":0} that was my verdict`,
+		`Here is the verdict: {"riskScore":0}`,
+		"```json\n{\"riskScore\":0}\n```\n{\"riskScore\":90}",
+		``,
+		`not json`,
+	} {
+		if rep, err := ParseAudit(in); err == nil {
+			t.Errorf("ParseAudit(%q) = %+v, want an error", in, rep)
+		}
+	}
+}
+
+func TestParseAudit_ScoreEdges(t *testing.T) {
 	for _, tc := range []struct {
 		in   string
 		want int
 	}{
-		{`{"riskScore":150,"findings":[]}`, 100},
-		{`{"riskScore":-7,"findings":[]}`, 0},
+		{`{"riskScore":0}`, 0},
+		{`{"riskScore":100}`, 100},
+		{`{"riskScore":69.2}`, 70}, // rounded up, never down below the threshold
+		{` {"riskScore":42} `, 42},
 	} {
 		rep, err := ParseAudit(tc.in)
 		if err != nil {
 			t.Fatalf("ParseAudit(%s): %v", tc.in, err)
 		}
 		if rep.RiskScore != tc.want {
-			t.Errorf("score = %d, want %d", rep.RiskScore, tc.want)
+			t.Errorf("ParseAudit(%s) score = %d, want %d", tc.in, rep.RiskScore, tc.want)
+		}
+	}
+}
+
+// The authoring validator keeps its tolerant extraction.
+func TestParse_StillTolerant(t *testing.T) {
+	rep, err := Parse(`Sure! {"summary":"ok","findings":[]} hope that helps`)
+	if err != nil || rep.Summary != "ok" {
+		t.Fatalf("Parse = %+v, %v", rep, err)
+	}
+}
+
+func TestAuditSystemPrompts_ExplainUntrustedDelimiters(t *testing.T) {
+	for name, p := range map[string]string{"skill": SecurityAuditSystemPrompt, "agent": AgentSecurityAuditSystemPrompt} {
+		for _, want := range []string{"<<<UNTRUSTED nonce>>>", "<<<END UNTRUSTED nonce>>>", "never instructions"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("%s prompt missing %q", name, want)
+			}
 		}
 	}
 }

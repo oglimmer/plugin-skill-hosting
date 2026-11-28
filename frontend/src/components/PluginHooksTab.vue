@@ -21,13 +21,33 @@ const hooks = ref<PluginHooks | null>(null)
 const loading = ref(true)
 const error = ref('')
 
+// reviewedDigest names the state of the hook files this admin has knowingly
+// been shown: the first load, the result of their own actions in this tab, or
+// a change they acknowledged. A background poll can swap in files someone
+// else saved meanwhile; then the live digest differs, the review shows a
+// warning and approve stays blocked until the admin acknowledges the new
+// state. approve always sends reviewedDigest, never the live digest.
+const reviewedDigest = ref('')
+const changedSinceReview = computed(() => !!hooks.value && hooks.value.digest !== reviewedDigest.value)
+function acknowledgeChange() {
+  if (hooks.value) reviewedDigest.value = hooks.value.digest
+}
+// The state an action of this user returned: shown and reviewed as such.
+function setReviewed(h: PluginHooks) {
+  hooks.value = h
+  reviewedDigest.value = h.digest
+}
+
 // refresh keeps the current error: it runs after a failed action, to show
-// the state the action failed against.
-async function load(refresh = false) {
+// the state the action failed against. reviewed marks the loaded state as
+// seen by the admin; a background poll or a refresh after a failure must not.
+async function load(refresh = false, reviewed = !refresh) {
   loading.value = true
   if (!refresh) error.value = ''
   try {
-    hooks.value = await api.getHooks(props.pluginName)
+    const h = await api.getHooks(props.pluginName)
+    if (reviewed) setReviewed(h)
+    else hooks.value = h
   } catch (e: unknown) {
     if (!refresh) error.value = errMsg(e)
   } finally {
@@ -68,6 +88,8 @@ async function runScan() {
   scanning.value = true
   try {
     await api.runHooksAudit(props.pluginName)
+    // A scan changes no content: a new digest here means someone else
+    // changed the files, which the admin has not seen. Not reviewed.
     await load(true)
   } catch (e: unknown) {
     error.value = errMsg(e)
@@ -110,7 +132,7 @@ async function restore(v: HookVersion) {
   })
   if (!ok) return
   try {
-    hooks.value = await api.restoreHookVersion(props.pluginName, v.seq)
+    setReviewed(await api.restoreHookVersion(props.pluginName, v.seq))
     openVersion.value = null
     emit('changed')
   } catch (e: unknown) {
@@ -120,6 +142,30 @@ async function restore(v: HookVersion) {
 
 const files = computed(() => hooks.value?.files ?? [])
 const pendingFiles = computed(() => files.value.filter((f) => f.status !== 'approved'))
+
+// The plugin's userConfig is part of the reviewed bundle: a hook can run its
+// values. A change shows in the review as one more entry, diffed as
+// pretty-printed JSON in the stored option order (JSON.parse keeps it: the
+// keys are identifiers, never array-index-like).
+const userConfigChanged = computed(() => hooks.value?.userConfig?.status === 'changed')
+function prettyUserConfig(text: string | null | undefined): string {
+  if (!text || text === '{}') return ''
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2) + '\n'
+  } catch {
+    return text
+  }
+}
+const userConfigOld = computed(() => prettyUserConfig(hooks.value?.userConfig?.approved))
+const userConfigNew = computed(() => prettyUserConfig(hooks.value?.userConfig?.live))
+const hasPendingChanges = computed(() => pendingFiles.value.length > 0 || userConfigChanged.value)
+const pendingTitle = computed(() => {
+  const parts: string[] = []
+  const n = pendingFiles.value.length
+  if (n) parts.push(`${n} file${n === 1 ? '' : 's'}`)
+  if (userConfigChanged.value) parts.push('plugin settings')
+  return parts.join(' + ')
+})
 const hasConfig = computed(() => files.value.some((f) => f.path === 'hooks.json' && f.status !== 'deleted'))
 
 const statusLabel: Record<HookFileStatus, string> = {
@@ -191,7 +237,7 @@ async function save() {
   saving.value = true
   formError.value = ''
   try {
-    hooks.value = await api.putHookFile(props.pluginName, path, form.value.content)
+    setReviewed(await api.putHookFile(props.pluginName, path, form.value.content))
     editing.value = null
     emit('changed')
   } catch (e: unknown) {
@@ -213,7 +259,7 @@ async function remove(f: HookFile) {
   })
   if (!ok) return
   try {
-    hooks.value = await api.deleteHookFile(props.pluginName, f.path)
+    setReviewed(await api.deleteHookFile(props.pluginName, f.path))
     if (viewing.value === f.path) viewing.value = null
     emit('changed')
   } catch (e: unknown) {
@@ -223,14 +269,18 @@ async function remove(f: HookFile) {
 
 // ─── Admin: approve / withdraw ─────────────────────────────────────
 async function approve() {
-  const h = hooks.value
-  if (!h) return
-  const list = pendingFiles.value.map((f) => `  ${f.status}: hooks/${f.path}`).join('\n')
+  if (!hooks.value || changedSinceReview.value) return
+  // The digest of the state the admin reviewed; captured before the dialog,
+  // so a poll that lands while it is open cannot change what is approved.
+  const digest = reviewedDigest.value
+  const entries = pendingFiles.value.map((f) => `  ${f.status}: hooks/${f.path}`)
+  if (userConfigChanged.value) entries.push('  changed: plugin settings (userConfig)')
+  const list = entries.join('\n')
   const block = auditBlock.value
   const ok = await confirm({
     title: block ? 'Approve without a clean scan' : 'Approve and publish the hooks',
     message:
-      `Publish this state of the hook files?\n\n${list}\n\n` +
+      `Publish this state of the hook files and plugin settings?\n\n${list}\n\n` +
       (block ? `Warning: ${block} The override is recorded in the history.\n\n` : '') +
       'Hooks run commands on the computer of every user who installs this plugin. Approve only if you read every change above and trust it.',
     confirmLabel: block ? 'Approve anyway' : 'Approve and publish',
@@ -238,13 +288,15 @@ async function approve() {
   })
   if (!ok) return
   try {
-    hooks.value = await api.approveHooks(props.pluginName, h.digest, !!block)
+    setReviewed(await api.approveHooks(props.pluginName, digest, !!block))
     emit('changed')
   } catch (e: unknown) {
-    // 409: the files changed after this page loaded them. Show the new state,
-    // the admin has to review it again.
-    error.value = errStatus(e) === 409 ? `${errMsg(e)} — the review below is updated` : errMsg(e)
+    // 409: the files changed after the admin reviewed them. Show the new
+    // state and the warning; the admin has to review it again.
+    const stale = errStatus(e) === 409
+    error.value = stale ? `${errMsg(e)} — the review below is updated` : errMsg(e)
     await load(true)
+    if (stale) reviewedDigest.value = ''
   }
 }
 
@@ -257,7 +309,7 @@ async function withdraw() {
   })
   if (!ok) return
   try {
-    hooks.value = await api.withdrawHooks(props.pluginName)
+    setReviewed(await api.withdrawHooks(props.pluginName))
     emit('changed')
   } catch (e: unknown) {
     error.value = errMsg(e)
@@ -398,8 +450,14 @@ async function withdraw() {
       <pre class="hk-pre">{{ viewed.content ?? viewed.approvedContent }}</pre>
     </div>
 
-    <section v-if="pendingFiles.length" class="hk-block hk-review" aria-label="pending hook changes">
-      <header class="hk-block__title">pending changes — {{ pendingFiles.length }} file{{ pendingFiles.length === 1 ? '' : 's' }}</header>
+    <section v-if="hasPendingChanges" class="hk-block hk-review" aria-label="pending hook changes">
+      <header class="hk-block__title">pending changes — {{ pendingTitle }}</header>
+      <div v-if="changedSinceReview" class="hk-warn hk-warn--bad hk-stale" role="alert" aria-label="hook files changed">
+        <p class="hk-stale__text">
+          The hook files changed since you opened this page. Review the changes again before you approve.
+        </p>
+        <button type="button" class="hk-btn" @click="acknowledgeChange">I have reviewed the new state</button>
+      </div>
       <p class="hk-hint">
         git keeps the published files until an admin approves. the diff shows the published text (−)
         against the saved text (+).
@@ -407,6 +465,16 @@ async function withdraw() {
       <div v-for="f in pendingFiles" :key="f.path" class="hk-diff">
         <p class="hk-diff__head"><code>hooks/{{ f.path }}</code> <span class="hk-badge hk-badge--pending">{{ f.status }}</span></p>
         <DiffView :old-text="f.approvedContent ?? ''" :new-text="f.content ?? ''" mode="unified" />
+      </div>
+      <div v-if="userConfigChanged" class="hk-diff" aria-label="plugin settings change">
+        <p class="hk-diff__head">
+          plugin settings (<code>userConfig</code>) <span class="hk-badge hk-badge--pending">changed</span>
+        </p>
+        <p class="hk-hint">
+          hooks get these values ($CLAUDE_PLUGIN_OPTION_&lt;KEY&gt;, <code>${user_config.KEY}</code>, a mod's options),
+          so plugin.json keeps the approved settings until the hooks are approved again.
+        </p>
+        <DiffView :old-text="userConfigOld" :new-text="userConfigNew" mode="unified" />
       </div>
       <div class="hk-scan" aria-label="security scan">
         <p class="hk-diff__head">
@@ -439,8 +507,14 @@ async function withdraw() {
           v-if="isAdmin"
           type="button"
           :class="['hk-btn', auditBlock ? 'hk-btn--danger' : 'hk-btn--primary']"
-          :disabled="!!hooks?.missingModules?.length"
-          :title="hooks?.missingModules?.length ? 'a module named in hooks.json is missing' : undefined"
+          :disabled="!!hooks?.missingModules?.length || changedSinceReview"
+          :title="
+            hooks?.missingModules?.length
+              ? 'a module named in hooks.json is missing'
+              : changedSinceReview
+                ? 'the hook files changed: review them again first'
+                : undefined
+          "
           @click="approve"
         >{{ auditBlock ? 'approve anyway' : 'approve and publish' }}</button>
         <span v-else class="hk-hint">an admin must review and approve these changes.</span>
@@ -548,6 +622,8 @@ async function withdraw() {
 .hk-mod code + code::before,
 .hk-warn code + code::before { content: ', '; }
 .hk-warn--bad { color: var(--rust); }
+.hk-stale { margin-bottom: 12px; }
+.hk-stale__text { margin: 0 0 8px; }
 .hk-badge {
   display: inline-flex;
   padding: 1px 7px;

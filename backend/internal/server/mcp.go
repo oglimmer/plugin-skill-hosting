@@ -60,28 +60,34 @@ type mcpListPluginsOut struct {
 
 type mcpSkillSummary struct {
 	Name        string    `json:"name"`
-	Description string    `json:"description"`
+	Description string    `json:"description,omitempty"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+	// PendingCheck marks a skill whose change waits for the security check
+	// and that the caller may not read yet; its description is left out.
+	PendingCheck bool `json:"pendingCheck,omitempty" jsonschema:"true when the skill has a change waiting for the security check; its description is withheld until it is published"`
 }
 
 type mcpPluginDetail struct {
-	Name        string            `json:"name"`
-	Description string            `json:"description"`
-	Version     string            `json:"version"`
-	OwnerName   string            `json:"ownerName"`
-	DisplayName string            `json:"displayName,omitempty"`
-	AuthorName  string            `json:"authorName,omitempty"`
-	AuthorEmail string            `json:"authorEmail,omitempty"`
-	AuthorURL   string            `json:"authorUrl,omitempty"`
-	License     string            `json:"license"`
-	Homepage    string            `json:"homepage"`
-	Keywords    []string          `json:"keywords"`
-	Types       string            `json:"types,omitempty" jsonschema:"the mod's type declarations file (plugin.json types)"`
-	UserConfig  string            `json:"userConfig,omitempty" jsonschema:"the plugin's userConfig (the settings Claude Code asks for when the plugin is enabled) as JSON text, options in the order Claude Code asks; the same format update_plugin takes"`
-	Skills      []mcpSkillSummary `json:"skills"`
-	Agents      []mcpAgentSummary `json:"agents"`
-	MCPServers  []mcpServerDetail `json:"mcpServers"`
-	Hooks       *HooksSummary     `json:"hooks,omitempty" jsonschema:"set when the plugin ships hook files; see get_hooks"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Version     string   `json:"version"`
+	OwnerName   string   `json:"ownerName"`
+	DisplayName string   `json:"displayName,omitempty"`
+	AuthorName  string   `json:"authorName,omitempty"`
+	AuthorEmail string   `json:"authorEmail,omitempty"`
+	AuthorURL   string   `json:"authorUrl,omitempty"`
+	License     string   `json:"license"`
+	Homepage    string   `json:"homepage"`
+	Keywords    []string `json:"keywords"`
+	Types       string   `json:"types,omitempty" jsonschema:"the mod's type declarations file (plugin.json types)"`
+	UserConfig  string   `json:"userConfig,omitempty" jsonschema:"the plugin's userConfig (the settings Claude Code asks for when the plugin is enabled) as JSON text, options in the order Claude Code asks; the same format update_plugin takes"`
+	// UserConfigPendingHooksReview: userConfig above is the saved value, but
+	// plugin.json still carries the one approved with the hooks.
+	UserConfigPendingHooksReview bool              `json:"userConfigPendingHooksReview" jsonschema:"true when userConfig was changed on a plugin with published hooks: plugin.json keeps the approved userConfig until an admin approves the hooks again"`
+	Skills                       []mcpSkillSummary `json:"skills"`
+	Agents                       []mcpAgentSummary `json:"agents"`
+	MCPServers                   []mcpServerDetail `json:"mcpServers"`
+	Hooks                        *HooksSummary     `json:"hooks,omitempty" jsonschema:"set when the plugin ships hook files; see get_hooks"`
 }
 
 type mcpSkillFileBrief struct {
@@ -233,6 +239,50 @@ func (a *App) resolveSkill(ctx context.Context, pluginID, name string) (*Skill, 
 	return s, nil
 }
 
+// With the audit gate on, a skill or agent with a pending or held change is
+// kept out of git because the check may yet flag it. Its stored content is
+// that unchecked change, so the MCP read tools hand it out only to the user
+// who made the change (the item's updated_by; created_by for an item never
+// updated) and to admins: the author's own workflow (create, add files, read
+// back while the check runs) keeps working, and nobody else's Claude is given
+// content that may be harmful. Write tools are not restricted, and their
+// results never echo stored content. With the gate off nothing is pending.
+
+// mayReadPending reports whether user may read the content of a pending item
+// last changed by updatedBy (or created by createdBy when never updated).
+func mayReadPending(user *User, updatedBy, createdBy *string) bool {
+	if user == nil {
+		return false
+	}
+	if user.IsAdmin {
+		return true
+	}
+	by := updatedBy
+	if by == nil {
+		by = createdBy
+	}
+	return by != nil && *by == user.ID
+}
+
+// errPendingCheck is the read tools' answer for a pending item the caller may
+// not read. Unlike a locked item it is not hidden: the web UI lists it.
+func errPendingCheck(noun, name string) error {
+	return fmt.Errorf("%s %q has a change that is waiting for the security check and is not published yet; try again later", noun, name)
+}
+
+// resolveReadableSkill is resolveSkill for the read tools: it also refuses a
+// pending skill to everyone but its author and admins.
+func (a *App) resolveReadableSkill(ctx context.Context, user *User, pluginID, name string) (*Skill, error) {
+	s, err := a.resolveSkill(ctx, pluginID, name)
+	if err != nil {
+		return nil, err
+	}
+	if s.AuditPending && !mayReadPending(user, s.UpdatedBy, s.CreatedBy) {
+		return nil, errPendingCheck("skill", s.Name)
+	}
+	return s, nil
+}
+
 // --- tools -----------------------------------------------------------------
 
 func (a *App) registerMCPTools(s *mcp.Server) {
@@ -293,7 +343,8 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 		Description: "Read a plugin's metadata, the lists of its skills and agents (names + descriptions, no bodies), its MCP servers (name, type, url, description), and a summary of its hook files (see get_hooks).",
 	}, instrumentMCP("get_plugin", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpPluginRefIn) (*mcp.CallToolResult, mcpPluginDetail, error) {
 		var zero mcpPluginDetail
-		if userFromCtx(ctx) == nil {
+		user := userFromCtx(ctx)
+		if user == nil {
 			return nil, zero, errors.New("unauthenticated")
 		}
 		p, err := a.resolvePlugin(ctx, in.Plugin)
@@ -318,9 +369,11 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 			Keywords:    p.Keywords,
 			Types:       p.TypesPath,
 			UserConfig:  userConfigAny(p.UserConfig),
-			Skills:      make([]mcpSkillSummary, 0, len(skills)),
-			Agents:      []mcpAgentSummary{},
-			MCPServers:  []mcpServerDetail{},
+
+			UserConfigPendingHooksReview: p.UserConfigPendingHooksReview,
+			Skills:                       make([]mcpSkillSummary, 0, len(skills)),
+			Agents:                       []mcpAgentSummary{},
+			MCPServers:                   []mcpServerDetail{},
 		}
 		for _, sk := range skills {
 			// Locked skills are hidden from MCP listings too, consistent with
@@ -328,11 +381,13 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 			if sk.Locked {
 				continue
 			}
-			out.Skills = append(out.Skills, mcpSkillSummary{
-				Name:        sk.Name,
-				Description: sk.Description,
-				UpdatedAt:   sk.UpdatedAt,
-			})
+			sum := mcpSkillSummary{Name: sk.Name, Description: sk.Description, UpdatedAt: sk.UpdatedAt}
+			// The stored description of a pending skill is part of the
+			// unchecked change: withhold it like get_skill withholds the body.
+			if sk.AuditPending && !mayReadPending(user, sk.UpdatedBy, sk.CreatedBy) {
+				sum.Description, sum.PendingCheck = "", true
+			}
+			out.Skills = append(out.Skills, sum)
 		}
 		agents, err := a.loadAgentsForPlugin(ctx, p.ID)
 		if err != nil {
@@ -343,12 +398,11 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 			if ag.Locked {
 				continue
 			}
-			out.Agents = append(out.Agents, mcpAgentSummary{
-				Name:        ag.Name,
-				Description: ag.Description,
-				Model:       ag.Model,
-				UpdatedAt:   ag.UpdatedAt,
-			})
+			sum := mcpAgentSummary{Name: ag.Name, Description: ag.Description, Model: ag.Model, UpdatedAt: ag.UpdatedAt}
+			if ag.AuditPending && !mayReadPending(user, ag.UpdatedBy, ag.CreatedBy) {
+				sum.Description, sum.Model, sum.PendingCheck = "", "", true
+			}
+			out.Agents = append(out.Agents, sum)
 		}
 		mcpServers, err := a.loadMCPServersForPlugin(ctx, p.ID)
 		if err != nil {
@@ -366,6 +420,9 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 		if hooks != nil {
 			hookNote = fmt.Sprintf(", %d hook file(s) (%s)", hooks.Files, hooks.Status)
 		}
+		if p.UserConfigPendingHooksReview {
+			hookNote += "; " + userConfigHeldNote
+		}
 		return okResult(fmt.Sprintf("plugin %q v%s, %d skill(s), %d agent(s), %d mcp server(s)%s",
 			p.Name, p.Version, len(out.Skills), len(out.Agents), len(out.MCPServers), hookNote), out)
 	}))
@@ -378,14 +435,15 @@ func (a *App) addToolGetSkill(s *mcp.Server) {
 		Description: "Read a skill's description, SKILL.md body, and the list of its supporting files.",
 	}, instrumentMCP("get_skill", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSkillRefIn) (*mcp.CallToolResult, mcpSkillDetail, error) {
 		var zero mcpSkillDetail
-		if userFromCtx(ctx) == nil {
+		user := userFromCtx(ctx)
+		if user == nil {
 			return nil, zero, errors.New("unauthenticated")
 		}
 		p, err := a.resolvePlugin(ctx, in.Plugin)
 		if err != nil {
 			return nil, zero, err
 		}
-		sk, err := a.resolveSkill(ctx, p.ID, in.Skill)
+		sk, err := a.resolveReadableSkill(ctx, user, p.ID, in.Skill)
 		if err != nil {
 			return nil, zero, err
 		}
@@ -522,8 +580,7 @@ func (a *App) addToolUpdateSkill(s *mcp.Server) {
 		}()
 
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE skills SET description = $1, body = $2, updated_at = now(), updated_by = $3,
-			                  audit_lock_suppressed = FALSE
+			UPDATE skills SET description = $1, body = $2, updated_at = now(), updated_by = $3
 			WHERE id = $4
 		`, in.Description, in.Body, user.ID, existing.ID); err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
@@ -558,14 +615,15 @@ func (a *App) addToolListSkillFiles(s *mcp.Server) {
 		Description: "List supporting files attached to a skill (paths + sizes, no content).",
 	}, instrumentMCP("list_skill_files", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSkillRefIn) (*mcp.CallToolResult, mcpListSkillFilesOut, error) {
 		var zero mcpListSkillFilesOut
-		if userFromCtx(ctx) == nil {
+		user := userFromCtx(ctx)
+		if user == nil {
 			return nil, zero, errors.New("unauthenticated")
 		}
 		p, err := a.resolvePlugin(ctx, in.Plugin)
 		if err != nil {
 			return nil, zero, err
 		}
-		sk, err := a.resolveSkill(ctx, p.ID, in.Skill)
+		sk, err := a.resolveReadableSkill(ctx, user, p.ID, in.Skill)
 		if err != nil {
 			return nil, zero, err
 		}
@@ -592,14 +650,15 @@ func (a *App) addToolGetSkillFile(s *mcp.Server) {
 		Description: "Read one supporting file from a skill. Binary files are returned as base64 (isBinary=true).",
 	}, instrumentMCP("get_skill_file", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSkillFileRefIn) (*mcp.CallToolResult, mcpSkillFileOut, error) {
 		var zero mcpSkillFileOut
-		if userFromCtx(ctx) == nil {
+		user := userFromCtx(ctx)
+		if user == nil {
 			return nil, zero, errors.New("unauthenticated")
 		}
 		p, err := a.resolvePlugin(ctx, in.Plugin)
 		if err != nil {
 			return nil, zero, err
 		}
-		sk, err := a.resolveSkill(ctx, p.ID, in.Skill)
+		sk, err := a.resolveReadableSkill(ctx, user, p.ID, in.Skill)
 		if err != nil {
 			return nil, zero, err
 		}

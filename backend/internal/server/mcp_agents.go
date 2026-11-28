@@ -17,9 +17,13 @@ import (
 
 type mcpAgentSummary struct {
 	Name        string    `json:"name"`
-	Description string    `json:"description"`
+	Description string    `json:"description,omitempty"`
 	Model       string    `json:"model,omitempty"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+	// PendingCheck marks an agent whose change waits for the security check
+	// and that the caller may not read yet; description and model are left
+	// out (see mayReadPending).
+	PendingCheck bool `json:"pendingCheck,omitempty" jsonschema:"true when the agent has a change waiting for the security check; its description and model are withheld until it is published"`
 }
 
 type mcpAgentDetail struct {
@@ -81,6 +85,19 @@ func (a *App) resolveAgent(ctx context.Context, pluginID, name string) (*Agent, 
 	return ag, nil
 }
 
+// resolveReadableAgent is resolveAgent for the read tools: it also refuses a
+// pending agent to everyone but its author and admins (see mayReadPending).
+func (a *App) resolveReadableAgent(ctx context.Context, user *User, pluginID, name string) (*Agent, error) {
+	ag, err := a.resolveAgent(ctx, pluginID, name)
+	if err != nil {
+		return nil, err
+	}
+	if ag.AuditPending && !mayReadPending(user, ag.UpdatedBy, ag.CreatedBy) {
+		return nil, errPendingCheck("agent", ag.Name)
+	}
+	return ag, nil
+}
+
 func toMCPAgentDetail(p *Plugin, ag *Agent) mcpAgentDetail {
 	return mcpAgentDetail{
 		Plugin:           p.Name,
@@ -103,14 +120,15 @@ func (a *App) addToolGetAgent(s *mcp.Server) {
 		Description: "Read a plugin agent (subagent): its description, system prompt body, model, tools and further frontmatter.",
 	}, instrumentMCP("get_agent", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpAgentRefIn) (*mcp.CallToolResult, mcpAgentDetail, error) {
 		var zero mcpAgentDetail
-		if userFromCtx(ctx) == nil {
+		user := userFromCtx(ctx)
+		if user == nil {
 			return nil, zero, errors.New("unauthenticated")
 		}
 		p, err := a.resolvePlugin(ctx, in.Plugin)
 		if err != nil {
 			return nil, zero, err
 		}
-		ag, err := a.resolveAgent(ctx, p.ID, in.Agent)
+		ag, err := a.resolveReadableAgent(ctx, user, p.ID, in.Agent)
 		if err != nil {
 			return nil, zero, err
 		}

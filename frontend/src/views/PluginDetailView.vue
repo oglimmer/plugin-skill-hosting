@@ -250,20 +250,38 @@ watch(hasChecking, schedulePoll)
 onUnmounted(() => clearTimeout(pollTimer))
 
 // Admin-only: publish a pending or held change without a passed check.
-async function approvePending(kind: 'skill' | 'agent', name: string) {
+// The approve is pinned to the pending content as rendered when the admin
+// clicked (its auditPendingToken, read before the dialog and never again):
+// if the item changes while the dialog is open, the server answers 409.
+const noTokenHint = 'the server sends no token for this pending change, so it cannot be published unchecked from here'
+async function approvePending(kind: 'skill' | 'agent', it: Skill | Agent) {
   if (!plugin.value) return
+  const pluginName = plugin.value.name
+  const name = it.name
+  const token = it.auditPendingToken
+  if (!token) return
+  const editPath = `/plugins/${pluginName}/${kind}s/${name}/edit`
   const ok = await confirm({
     title: `Publish ${kind} "${name}" without a security check`,
-    message: 'This change has not passed the security check. Publishing it puts the content in git and in front of every user of this plugin. Only do this if you have read the change yourself.',
+    message:
+      'This change has not passed the security check. Publishing it puts the content in git and in front of every user of this plugin. Only do this if you have read the change yourself.\n\n' +
+      `Read the pending content first: open the ${kind} (click its name in the list, or go to ${editPath}). Only the version on the page when you clicked is published; if it changes meanwhile, publishing is refused.`,
     confirmLabel: 'Publish unchecked',
     danger: true,
   })
   if (!ok) return
   try {
-    if (kind === 'skill') await api.approveSkillAudit(plugin.value.name, name)
-    else await api.approveAgentAudit(plugin.value.name, name)
+    if (kind === 'skill') await api.approveSkillAudit(pluginName, name, token)
+    else await api.approveAgentAudit(pluginName, name, token)
     await load()
   } catch (e: unknown) {
+    if (errStatus(e) === 409) {
+      // The pending content changed after the page showed it: show the new
+      // state and make the admin read it, never retry on their behalf.
+      await load()
+      error.value = `This ${kind} changed after you opened the page. Open it and read the new version before publishing.`
+      return
+    }
     error.value = errMsg(e)
   }
 }
@@ -676,7 +694,9 @@ watch(() => route.query.tab, (tab) => {
                   v-if="s.auditPending && !s.locked"
                   type="button"
                   class="pd-btn pd-btn--danger"
-                  @click="approvePending('skill', s.name)"
+                  :disabled="!s.auditPendingToken"
+                  :title="s.auditPendingToken ? undefined : noTokenHint"
+                  @click="approvePending('skill', s)"
                 >publish unchecked</button>
                 <button
                   v-if="!s.locked"
@@ -805,7 +825,9 @@ watch(() => route.query.tab, (tab) => {
                 v-if="ag.auditPending && !ag.locked"
                 type="button"
                 class="pd-btn pd-btn--danger"
-                @click="approvePending('agent', ag.name)"
+                :disabled="!ag.auditPendingToken"
+                :title="ag.auditPendingToken ? undefined : noTokenHint"
+                @click="approvePending('agent', ag)"
               >publish unchecked</button>
               <button
                 v-if="!ag.locked"
@@ -1069,10 +1091,11 @@ watch(() => route.query.tab, (tab) => {
             <dt>keywords</dt>
             <dd>{{ plugin.keywords.join(', ') }}</dd>
           </template>
-          <template v-if="userConfigEntries.length">
+          <template v-if="userConfigEntries.length || plugin.userConfigPendingHooksReview">
             <dt>settings</dt>
             <dd>
-              <ul class="pd-settings" aria-label="settings">
+              <span v-if="!userConfigEntries.length" class="pd-meta__dim">none</span>
+              <ul v-else class="pd-settings" aria-label="settings">
                 <li v-for="[key, o] in userConfigEntries" :key="key">
                   <code>{{ key }}</code>
                   <span class="pd-meta__dim"> · {{ o.type }}{{ o.multiple ? ' list' : '' }}{{ o.sensitive ? ' · secret' : '' }}{{ o.required ? ' · required' : '' }}</span>
@@ -1081,6 +1104,9 @@ watch(() => route.query.tab, (tab) => {
                   <div class="pd-meta__dim pd-settings__env">{{ o.description }} · <code>${{ envName(key) }}</code></div>
                 </li>
               </ul>
+              <p v-if="plugin.userConfigPendingHooksReview" class="pd-form__note" role="status" aria-label="settings not published">
+                These settings are saved but not published yet: this plugin has approved hooks, and an admin must approve the hooks again.
+              </p>
             </dd>
           </template>
           <dt>updated</dt>
@@ -1148,6 +1174,9 @@ watch(() => route.query.tab, (tab) => {
           <div class="pd-field">
             <span class="pd-field__label">settings (userConfig)</span>
             <UserConfigEditor v-model="editUserConfig" />
+            <p v-if="plugin.userConfigPendingHooksReview" class="pd-form__note" role="status">
+              These settings are saved but not published yet: this plugin has approved hooks, and an admin must approve the hooks again.
+            </p>
           </div>
           <p class="pd-form__note">
             version is managed automatically — it bumps as skills change.

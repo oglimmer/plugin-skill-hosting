@@ -80,7 +80,13 @@ const envVars = [
         get one alert, the check is retried every few minutes, and an admin can
         publish it by hand with
         <code>POST /api/plugins/{name}/skills/{skill}/audit-approve</code> (or
-        <code>…/agents/{agent}/audit-approve</code>). Items carry
+        <code>…/agents/{agent}/audit-approve</code>), sending the item's
+        <code>auditPendingToken</code> as <code>{"token": …}</code>; if the content
+        changed since the admin reviewed it the approve answers <code>409</code>.
+        Publishing a gated change bumps the plugin's patch version when it goes live,
+        and a lock (manual or by the audit) bumps the major. Over MCP, a pending
+        item's content is readable only by the user who made the change and by
+        admins. Items carry
         <code>auditPending</code> / <code>auditPendingError</code> in the REST API,
         and <code>GET /api/audit/results</code> lists them under
         <code>pending</code>. With <code>AUDIT_ON_CHANGE</code> off, changes publish

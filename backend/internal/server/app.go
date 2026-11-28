@@ -142,6 +142,14 @@ type Plugin struct {
 	// UserConfig is the manifest's userConfig object (normalized JSON, "{}"
 	// when the plugin has no options). See plugin_manifest.go.
 	UserConfig json.RawMessage `json:"userConfig"`
+	// UserConfigPendingHooksReview: the plugin has published hooks, so
+	// plugin.json keeps the userConfig approved with them, and UserConfig
+	// differs from it: the change waits for an admin to approve the hooks
+	// again (hooks_user_config.go).
+	UserConfigPendingHooksReview bool `json:"userConfigPendingHooksReview"`
+	// hooksApprovedUserConfig is the userConfig approved with the hooks; nil
+	// when never snapshotted.
+	hooksApprovedUserConfig *string
 	// TypesPath is the manifest's "types": a mod's .d.ts declarations, a
 	// hook file ("./hooks/..."). '' when unset.
 	TypesPath     string        `json:"types"`
@@ -186,9 +194,20 @@ type Skill struct {
 	// content has not passed the security audit yet, so it is not published:
 	// git still serves the last published copy. A non-empty AuditPendingError
 	// means the last check attempt failed and the change is held.
+	// AuditPendingToken is set exactly when AuditPending is: it names the
+	// pending content and changes with every content change. An admin's
+	// audit-approve must send it back, so the approve covers only the content
+	// the admin reviewed.
 	AuditPending      bool       `json:"auditPending"`
 	AuditPendingAt    *time.Time `json:"auditPendingAt,omitempty"`
 	AuditPendingError string     `json:"auditPendingError,omitempty"`
+	AuditPendingToken string     `json:"auditPendingToken,omitempty"`
+	// FrontmatterInvalid is computed on read: the stored extraFrontmatter fails
+	// validateSkillExtraFrontmatter (typically a "hooks" key saved before that
+	// was refused). Such a skill is withdrawn from git until it is edited;
+	// FrontmatterError says why.
+	FrontmatterInvalid bool   `json:"frontmatterInvalid,omitempty"`
+	FrontmatterError   string `json:"frontmatterError,omitempty"`
 }
 
 type SkillVersion struct {

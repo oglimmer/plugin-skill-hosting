@@ -181,6 +181,9 @@ func (e *gateEnv) mustOK(rec *httptest.ResponseRecorder, what string) {
 	}
 }
 
+// approveBody is the audit-approve request body for a reviewed pending token.
+func approveBody(token string) string { return jsonBody(map[string]string{"token": token}) }
+
 func jsonBody(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
@@ -462,7 +465,8 @@ func TestAuditGate_FailedCheckHoldsTheChange(t *testing.T) {
 	e.updateSkill("demo", "version three")
 	e.claude.next(t).fail()
 	waitFor(t, "second hold", func() bool { return e.skill("demo").AuditPendingError != "" })
-	rec := e.do(e.app.handleApproveSkillAudit, e.admin, http.MethodPost, "", "skill", "demo")
+	approvedToken := e.skill("demo").AuditPendingToken
+	rec := e.do(e.app.handleApproveSkillAudit, e.admin, http.MethodPost, approveBody(approvedToken), "skill", "demo")
 	e.mustOK(rec, "admin approve")
 	if out, _ := e.published(md); !strings.Contains(out, "version three") {
 		t.Fatalf("admin approval should publish the held change; got:\n%s", out)
@@ -470,8 +474,8 @@ func TestAuditGate_FailedCheckHoldsTheChange(t *testing.T) {
 	if e.skill("demo").AuditPending {
 		t.Error("an approved skill should not stay pending")
 	}
-	// Nothing left to approve.
-	if rec := e.do(e.app.handleApproveSkillAudit, e.admin, http.MethodPost, "", "skill", "demo"); rec.Code != http.StatusConflict {
+	// Nothing left to approve: the token the admin reviewed is spent.
+	if rec := e.do(e.app.handleApproveSkillAudit, e.admin, http.MethodPost, approveBody(approvedToken), "skill", "demo"); rec.Code != http.StatusConflict {
 		t.Errorf("approving a non-pending skill = %d, want 409", rec.Code)
 	}
 }
@@ -531,7 +535,7 @@ func TestAuditGate_Agents(t *testing.T) {
 	if _, ok := e.published("agents/second.md"); ok {
 		t.Fatal("a held agent must not be published")
 	}
-	e.mustOK(e.do(e.app.handleApproveAgentAudit, e.admin, http.MethodPost, "", "agent", "second"), "approve agent")
+	e.mustOK(e.do(e.app.handleApproveAgentAudit, e.admin, http.MethodPost, approveBody(e.agent("second").AuditPendingToken), "agent", "second"), "approve agent")
 	if _, ok := e.published("agents/second.md"); !ok {
 		t.Error("admin approval should publish the held agent")
 	}

@@ -125,3 +125,25 @@ func TestParseDomainList(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckAuditGateConfig(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+	}{
+		{"gate on without a key refuses to start", Config{AuditOnChange: true}, true},
+		{"gate on with a blank key refuses to start", Config{AuditOnChange: true, AnthropicAPIKey: "  "}, true},
+		{"gate on with a key is fine", Config{AuditOnChange: true, AnthropicAPIKey: "sk-ant-x"}, false},
+		{"gate off without a key is fine", Config{}, false},
+	}
+	for _, c := range cases {
+		err := checkAuditGateConfig(c.cfg)
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s: err = %v, wantErr %v", c.name, err, c.wantErr)
+		}
+		if err != nil && !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
+			t.Errorf("%s: error should name the missing key: %v", c.name, err)
+		}
+	}
+}

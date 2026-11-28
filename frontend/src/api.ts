@@ -320,14 +320,18 @@ export const api = {
       method: 'POST',
     }),
   // Admin-only override for the audit gate: publish a pending or held change
-  // without a passed security check.
-  approveSkillAudit: (pluginName: string, skillName: string) =>
+  // without a passed security check. `token` is the item's auditPendingToken
+  // as the admin saw it: the server answers 409 when the pending content
+  // changed since, so an approve never covers content the admin did not see.
+  approveSkillAudit: (pluginName: string, skillName: string, token: string) =>
     request<Skill>(`/api/plugins/${pluginName}/skills/${skillName}/audit-approve`, {
       method: 'POST',
+      body: JSON.stringify({ token }),
     }),
-  approveAgentAudit: (pluginName: string, agentName: string) =>
+  approveAgentAudit: (pluginName: string, agentName: string, token: string) =>
     request<Agent>(`/api/plugins/${pluginName}/agents/${agentName}/audit-approve`, {
       method: 'POST',
+      body: JSON.stringify({ token }),
     }),
   // Admin-only, same contract as lockSkill / unlockSkill.
   lockAgent: (pluginName: string, agentName: string, reason: string) =>

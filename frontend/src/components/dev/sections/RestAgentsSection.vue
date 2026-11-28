@@ -143,6 +143,14 @@ import Endpoint from '../Endpoint.vue'
       path="/api/plugins/{name}/agents/{agent}/audit-approve"
       summary="Publish an agent's pending or held change without a passed security check. Admin-only."
     >
+      <template #request>
+<pre>{ "token": "&lt;auditPendingToken&gt;" }</pre>
+        <p>
+          <code>token</code> is the agent's <code>auditPendingToken</code> (present
+          exactly while <code>auditPending</code> is true) as the admin saw it. Only
+          that content is published, with a patch bump.
+        </p>
+      </template>
       <template #response>
         <p>
           <code>200 OK</code> with the updated agent object
@@ -152,9 +160,10 @@ import Endpoint from '../Endpoint.vue'
       </template>
       <template #errors>
         <ul class="dev-list">
+          <li><code>400</code> — body or <code>token</code> missing or malformed</li>
           <li><code>403</code> — caller is not an admin</li>
           <li><code>404</code> — plugin or agent not found</li>
-          <li><code>409</code> — the agent has no pending change</li>
+          <li><code>409</code> — the content changed since it was reviewed (the token is no longer the pending one), or the agent has no pending change</li>
         </ul>
       </template>
     </Endpoint>
@@ -167,7 +176,7 @@ import Endpoint from '../Endpoint.vue'
         locked, <code>PUT</code> returns <code>403</code>, and only an admin can
         delete it. Locks are set manually by an admin or automatically by the
         <a href="#audit">security audit</a>; only an admin can lock or unlock.
-        Locking does not bump the plugin version.
+        Locking and unlocking bump the plugin's major version.
       </p>
     </aside>
 

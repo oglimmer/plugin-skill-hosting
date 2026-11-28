@@ -5,6 +5,7 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"log"
 	"net/url"
 	"os"
@@ -225,6 +226,9 @@ func Load() Config {
 		}
 		log.Printf("WARN: JWT_SECRET is insecure (default or under %d chars) — permitted only because ALLOW_INSECURE_JWT_SECRET=true; never do this in production", minJWTSecretLen)
 	}
+	if err := checkAuditGateConfig(c); err != nil {
+		log.Fatalf("%v", err)
+	}
 	// DataDir is used as a git remote URL for the per-plugin work tree's
 	// `origin`; a relative path would be resolved against the work tree's
 	// cwd at push time and fail. Absolute paths from Docker/Helm pass
@@ -265,6 +269,18 @@ func deriveAPITokenKey(explicit, jwtSecret string) []byte {
 	}
 	sum := sha256.Sum256([]byte("api-token-enc:v1\x00" + jwtSecret))
 	return sum[:]
+}
+
+// checkAuditGateConfig refuses the audit gate without an API key. The gate
+// (AUDIT_ON_CHANGE=true) promises that no changed skill or agent is published
+// before the security check passed; without a key no check can run, and the
+// operator asked for a guarantee the server could not keep. Starting anyway
+// would publish every write at once, so the server does not start.
+func checkAuditGateConfig(c Config) error {
+	if c.AuditOnChange && strings.TrimSpace(c.AnthropicAPIKey) == "" {
+		return errors.New("AUDIT_ON_CHANGE=true needs ANTHROPIC_API_KEY: the audit gate publishes changed skills and agents only after the security check, which cannot run without a key — set ANTHROPIC_API_KEY or set AUDIT_ON_CHANGE=false")
+	}
+	return nil
 }
 
 // insecureJWTSecret reports whether a JWT signing secret is unsafe to sign real

@@ -58,6 +58,7 @@ type Agent struct {
 	AuditPending      bool       `json:"auditPending"`
 	AuditPendingAt    *time.Time `json:"auditPendingAt,omitempty"`
 	AuditPendingError string     `json:"auditPendingError,omitempty"`
+	AuditPendingToken string     `json:"auditPendingToken,omitempty"`
 }
 
 // Limits on agent content. The description cap is a sanity bound, not a Claude
@@ -157,16 +158,12 @@ func hasControlChars(s string) bool {
 // to the generated frontmatter. It rejects anything that would end the
 // frontmatter block early or duplicate a key that has its own field.
 func validateAgentExtraFrontmatter(extra string) (string, error) {
-	extra = strings.TrimSpace(strings.ReplaceAll(extra, "\r\n", "\n"))
-	if extra == "" {
-		return "", nil
-	}
-	if len(extra) > maxAgentExtraBytes {
-		return "", fmt.Errorf("extraFrontmatter exceeds %d byte limit", maxAgentExtraBytes)
+	extra, err := normalizeExtraFrontmatter(extra, maxAgentExtraBytes)
+	if err != nil || extra == "" {
+		return extra, err
 	}
 	for _, line := range strings.Split(extra, "\n") {
-		trimmedRight := strings.TrimRight(line, " \t")
-		if trimmedRight == "---" || trimmedRight == "..." {
+		if isYAMLDocumentMarker(line) {
 			return "", errors.New("extraFrontmatter must not contain a '---' or '...' document marker")
 		}
 		if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
@@ -180,6 +177,23 @@ func validateAgentExtraFrontmatter(extra string) (string, error) {
 		}
 	}
 	return extra, nil
+}
+
+// normalizeExtraFrontmatter turns CRLF line breaks into LF, trims the text and
+// enforces the byte limit. Shared by the agent and skill validators.
+func normalizeExtraFrontmatter(extra string, maxBytes int) (string, error) {
+	extra = strings.TrimSpace(strings.ReplaceAll(extra, "\r\n", "\n"))
+	if len(extra) > maxBytes {
+		return "", fmt.Errorf("extraFrontmatter exceeds %d byte limit", maxBytes)
+	}
+	return extra, nil
+}
+
+// isYAMLDocumentMarker reports whether line would end the frontmatter block
+// ("---") or the YAML document ("...").
+func isYAMLDocumentMarker(line string) bool {
+	trimmedRight := strings.TrimRight(line, " \t")
+	return trimmedRight == "---" || trimmedRight == "..."
 }
 
 // yamlPlainRe matches strings that are safe to write as a plain (unquoted)
@@ -214,7 +228,7 @@ func buildAgentMarkdown(ag Agent) string {
 	var b strings.Builder
 	b.WriteString("---\n")
 	b.WriteString("name: " + ag.Name + "\n")
-	b.WriteString("description: " + yamlScalar(strings.Join(strings.Fields(ag.Description), " ")) + "\n")
+	b.WriteString("description: " + yamlScalar(foldWhitespace(ag.Description)) + "\n")
 	if ag.Model != "" {
 		b.WriteString("model: " + yamlScalar(ag.Model) + "\n")
 	}
@@ -284,7 +298,7 @@ const agentSelect = `
 	       g.created_by, cu.username,
 	       g.updated_by, uu.username,
 	       g.locked_at, g.locked_by, lu.username, g.lock_source, g.lock_reason,
-	       g.audit_pending_token IS NOT NULL, g.audit_pending_at, g.audit_pending_error
+	       g.audit_pending_token::text, g.audit_pending_at, g.audit_pending_error
 	FROM agents g
 	LEFT JOIN users cu ON cu.id = g.created_by
 	LEFT JOIN users uu ON uu.id = g.updated_by
@@ -303,15 +317,18 @@ func (a *App) queryAgents(ctx context.Context, where string, args ...interface{}
 		var createdBy, createdByName, updatedBy, updatedByName sql.NullString
 		var lockedAt sql.NullTime
 		var lockedBy, lockedByName, lockSource sql.NullString
+		var auditPendingToken sql.NullString
 		var auditPendingAt sql.NullTime
 		if err := rows.Scan(&ag.ID, &ag.PluginID, &ag.Name, &ag.Description, &ag.Body, &ag.Model, &ag.Tools, &ag.ExtraFrontmatter,
 			&ag.CreatedAt, &ag.UpdatedAt,
 			&createdBy, &createdByName,
 			&updatedBy, &updatedByName,
 			&lockedAt, &lockedBy, &lockedByName, &lockSource, &ag.LockReason,
-			&ag.AuditPending, &auditPendingAt, &ag.AuditPendingError); err != nil {
+			&auditPendingToken, &auditPendingAt, &ag.AuditPendingError); err != nil {
 			return nil, err
 		}
+		ag.AuditPending = auditPendingToken.Valid
+		ag.AuditPendingToken = auditPendingToken.String
 		if auditPendingAt.Valid {
 			t := auditPendingAt.Time
 			ag.AuditPendingAt = &t
@@ -384,8 +401,9 @@ func (a *App) insertAgent(ctx context.Context, p *Plugin, f agentFields, userID 
 		}
 		return err
 	}
-	// Audit gate: mark pending in the same transaction as the content write.
-	if err := a.markAuditPending(ctx, tx, auditKindAgent, id); err != nil {
+	// Lock-suppression and audit-gate bookkeeping, in the same transaction as
+	// the content write (see markContentChanged).
+	if err := a.markContentChanged(ctx, tx, auditKindAgent, id); err != nil {
 		return err
 	}
 	// Bump a copy so p.Version only changes once the commit has succeeded.
@@ -411,13 +429,12 @@ func (a *App) updateAgentRow(ctx context.Context, p *Plugin, existing *Agent, f 
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE agents SET description = $1, body = $2, model = $3, tools = $4, extra_frontmatter = $5,
-		                  updated_at = now(), updated_by = $6,
-		                  audit_lock_suppressed = FALSE
+		                  updated_at = now(), updated_by = $6
 		WHERE id = $7
 	`, f.Description, f.Body, f.Model, f.Tools, f.ExtraFrontmatter, userID, existing.ID); err != nil {
 		return err
 	}
-	if err := a.markAuditPending(ctx, tx, auditKindAgent, existing.ID); err != nil {
+	if err := a.markContentChanged(ctx, tx, auditKindAgent, existing.ID); err != nil {
 		return err
 	}
 	bumped := *p

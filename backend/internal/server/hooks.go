@@ -83,10 +83,11 @@ type HookFile struct {
 // PluginHooks is a plugin's whole hook bundle.
 type PluginHooks struct {
 	// Status: none (no hook files), approved (git has exactly the live
-	// files) or pending (a change waits for an admin).
+	// files and userConfig) or pending (a change waits for an admin).
 	Status string `json:"status"`
-	// Digest names the live state. The approve call must send it back, so an
-	// admin can only approve the state they reviewed.
+	// Digest names the live state: the files and the live userConfig (see
+	// hooks_user_config.go). The approve call must send it back, so an admin
+	// can only approve the state they reviewed.
 	Digest string     `json:"digest"`
 	Files  []HookFile `json:"files"`
 	// Published reports whether git holds any hook file now.
@@ -96,6 +97,10 @@ type PluginHooks struct {
 	// bundle with a missing module cannot be approved.
 	Modules        []string `json:"modules,omitempty"`
 	MissingModules []string `json:"missingModules,omitempty"`
+	// UserConfig is the plugin's userConfig as part of the bundle: what is
+	// published with the hooks and what an approve would publish. Set when
+	// the plugin has hook files.
+	UserConfig *HooksUserConfigState `json:"userConfig,omitempty"`
 
 	// Security scan (hook_audit.go), set by the REST/MCP read paths. Audit is
 	// the newest verdict for exactly Digest; nil when that state was never
@@ -128,6 +133,12 @@ type hooksAuditBlock struct{ msg string }
 
 func (e *hooksAuditBlock) Error() string { return e.msg }
 
+// hooksRefBlock refuses an approve of a bundle that references a file outside
+// hooks/ (see hook_refs.go); no override: the bundle must be fixed.
+type hooksRefBlock struct{ msg string }
+
+func (e *hooksRefBlock) Error() string { return e.msg }
+
 // hookStatus derives the status of one file from its two copies.
 func hookStatus(live, approved *string) string {
 	switch {
@@ -146,6 +157,8 @@ func isExecutableHook(content string) bool { return strings.HasPrefix(content, "
 
 // hooksDigest is a sha256 over the live state of every file, in path order.
 // A deleted file counts as well, so approving a removal needs the digest too.
+// It covers the files only; the bundle's digest (hooksBundleDigest) adds the
+// userConfig.
 func hooksDigest(files []HookFile) string {
 	sorted := make([]HookFile, len(files))
 	copy(sorted, files)
@@ -165,10 +178,16 @@ func hooksDigest(files []HookFile) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func buildPluginHooks(files []HookFile) *PluginHooks {
-	out := &PluginHooks{Status: hooksStatusNone, Files: files, Digest: hooksDigest(files)}
+// buildPluginHooks derives the bundle from its files and the plugin's two
+// userConfig texts.
+func buildPluginHooks(files []HookFile, uc hooksUserConfig) *PluginHooks {
+	out := &PluginHooks{Status: hooksStatusNone, Files: files, Digest: hooksBundleDigest(files, uc.Live)}
 	if len(files) > 0 {
 		out.Status = hooksStatusApproved
+		out.UserConfig = uc.state(files)
+	}
+	if uc.pending(files) {
+		out.Status = hooksStatusPending
 	}
 	for _, f := range files {
 		if f.Status != hookFileStatusApproved {
@@ -407,9 +426,11 @@ func validateNewHookFileContent(p, content string) error {
 		return err
 	}
 	if p == hooksConfigPath {
-		return checkShellUserConfig(content)
+		if err := checkShellUserConfig(content); err != nil {
+			return err
+		}
 	}
-	return nil
+	return checkHookFileRefs(p, content)
 }
 
 // checkShellUserConfig refuses ${user_config.*} in a shell-form command:
@@ -528,7 +549,11 @@ func (a *App) loadPluginHooks(ctx context.Context, pluginID string) (*PluginHook
 	if err != nil {
 		return nil, err
 	}
-	return buildPluginHooks(files), nil
+	uc, err := loadHooksUserConfig(ctx, a.DB, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	return buildPluginHooks(files, uc), nil
 }
 
 // loadHooksSummary returns nil for a plugin without hook files.
@@ -617,7 +642,11 @@ func (a *App) upsertHookFile(ctx context.Context, plugin *Plugin, p, content str
 	if err != nil {
 		return false, err
 	}
-	wasPending := hasPendingHook(files)
+	uc, err := loadHooksUserConfig(ctx, tx, plugin.ID)
+	if err != nil {
+		return false, err
+	}
+	wasPending := hooksBundlePending(files, uc)
 
 	total, count := len(content), 1
 	for _, f := range files {
@@ -651,7 +680,7 @@ func (a *App) upsertHookFile(ctx context.Context, plugin *Plugin, p, content str
 		if err != nil {
 			return false, err
 		}
-		nowPending = hasPendingHook(after)
+		nowPending = hooksBundlePending(after, uc)
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
@@ -689,7 +718,11 @@ func (a *App) deleteHookFile(ctx context.Context, plugin *Plugin, p string) (boo
 	if target == nil || target.Content == nil {
 		return false, errHookFileNotFound
 	}
-	wasPending := hasPendingHook(files)
+	uc, err := loadHooksUserConfig(ctx, tx, plugin.ID)
+	if err != nil {
+		return false, err
+	}
+	wasPending := hooksBundlePending(files, uc)
 	if target.approved == nil {
 		_, err = tx.ExecContext(ctx, `DELETE FROM hook_files WHERE plugin_id = $1 AND path = $2`, plugin.ID, p)
 	} else {
@@ -709,10 +742,11 @@ func (a *App) deleteHookFile(ctx context.Context, plugin *Plugin, p string) (boo
 	return becamePending, nil
 }
 
-// approveHooks publishes the live state of all hook files, but only when it
-// still has the digest the admin reviewed. The security scan of that digest
-// must be clean when the audit gate is on; a flagged verdict always needs
-// override. override is recorded in the version history.
+// approveHooks publishes the live state of all hook files and the live
+// userConfig, but only when they still have the digest the admin reviewed.
+// The security scan of that digest must be clean when the audit gate is on; a
+// flagged verdict always needs override. override is recorded in the version
+// history.
 func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, user *User, override bool) error {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -726,14 +760,30 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 	if err != nil {
 		return err
 	}
-	if hooksDigest(files) != digest {
+	// Read under the row lock: updatePluginMeta takes it too, so the
+	// userConfig cannot change between this check and the snapshot below.
+	uc, err := loadHooksUserConfig(ctx, tx, plugin.ID)
+	if err != nil {
+		return err
+	}
+	if hooksBundleDigest(files, uc.Live) != digest {
 		return errHooksStale
 	}
-	if !hasPendingHook(files) {
+	if !hooksBundlePending(files, uc) {
 		return errHooksNothingPending
 	}
 	if missing := missingHookModules(files); len(missing) > 0 {
 		return fmt.Errorf("%w: hooks/%s", errHooksModuleMissing, strings.Join(missing, ", hooks/"))
+	}
+	// A bundle saved before the outside-hooks/ rule existed must be fixed
+	// before it can be published again (hook_refs.go).
+	for _, f := range files {
+		if f.Content == nil {
+			continue
+		}
+		if err := checkHookFileRefs(f.Path, *f.Content); err != nil {
+			return &hooksRefBlock{err.Error()}
+		}
 	}
 	verdict, err := latestHookAudit(ctx, tx, plugin.ID, digest)
 	if err != nil {
@@ -766,6 +816,17 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 	if _, err := tx.ExecContext(ctx, `DELETE FROM hook_files WHERE plugin_id = $1 AND content IS NULL`, plugin.ID); err != nil {
 		return err
 	}
+	// The userConfig the admin saw is published with the files. With no file
+	// left in git there are no hooks to read it, so no snapshot is kept and
+	// the live userConfig is published (migrations/0026).
+	var snapshot any
+	if willPublish {
+		snapshot = uc.Live
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE plugins SET hooks_approved_user_config = $2 WHERE id = $1`,
+		plugin.ID, snapshot); err != nil {
+		return err
+	}
 	bumped := *plugin
 	kind := semver.BumpMinor
 	if wasPublished != willPublish {
@@ -777,7 +838,7 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 		}
 	}
 	published := liveHookFiles(files)
-	if err := insertHookVersion(ctx, tx, plugin.ID, hookVersionApprove, bundleDigest(published), bumped.Version,
+	if err := insertHookVersion(ctx, tx, plugin.ID, hookVersionApprove, bundleDigest(published, uc.Live), bumped.Version,
 		usedOverride, block, user, published); err != nil {
 		return err
 	}
@@ -790,6 +851,8 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 
 // withdrawHooks removes every hook file from git at once, for an emergency.
 // The live files stay, so they show as pending and can be approved again.
+// The userConfig snapshot goes with the approvals (clearHookApprovals): with
+// no hooks published, plugin.json carries the live userConfig again.
 func (a *App) withdrawHooks(ctx context.Context, plugin *Plugin, user *User) error {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -803,7 +866,7 @@ func (a *App) withdrawHooks(ctx context.Context, plugin *Plugin, user *User) err
 	if err != nil {
 		return err
 	}
-	if !buildPluginHooks(files).Published {
+	if !hooksPublished(files) {
 		return errHooksNotPublished
 	}
 	if err := clearHookApprovals(ctx, tx, plugin.ID); err != nil {
@@ -831,7 +894,11 @@ const hooksPendingNote = "pending admin approval, not published yet"
 func (a *App) alertHooksPending(p *Plugin, by *User, filePath string) {
 	subject := fmt.Sprintf("[%s] hooks of %s wait for approval", a.Cfg.MarketplaceName, p.Name)
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s changed the hooks of plugin %q on %s: hooks/%s\n\n", by.Username, p.Name, a.Cfg.MarketplaceName, filePath)
+	what := filePath
+	if !strings.HasPrefix(what, "(") {
+		what = "hooks/" + what
+	}
+	fmt.Fprintf(&sb, "%s changed the hooks of plugin %q on %s: %s\n\n", by.Username, p.Name, a.Cfg.MarketplaceName, what)
 	sb.WriteString("The change is NOT published until an admin reviews and approves the hooks on the plugin page.\n")
 	sb.WriteString("Hooks run commands on the machine of every user who installs the plugin. Read every changed file before you approve.\n")
 	if base := strings.TrimRight(a.Cfg.PublicBaseURL, "/"); base != "" {
@@ -990,7 +1057,9 @@ func (a *App) handleApproveHooks(w http.ResponseWriter, r *http.Request) {
 	}
 	err := a.approveHooks(r.Context(), p, req.Digest, user, req.Override)
 	var block *hooksAuditBlock
-	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) || errors.Is(err, errHooksModuleMissing) || errors.As(err, &block) {
+	var refBlock *hooksRefBlock
+	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) || errors.Is(err, errHooksModuleMissing) ||
+		errors.As(err, &block) || errors.As(err, &refBlock) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}

@@ -141,16 +141,46 @@ func Parse(s string) (*Report, error) {
 	return &report, nil
 }
 
-func extractJSONObject(s string) ([]byte, error) {
+// stripCodeFence removes surrounding whitespace and one Markdown code fence.
+func stripCodeFence(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(s, "```json")
 	s = strings.TrimPrefix(s, "```")
 	s = strings.TrimSuffix(s, "```")
-	s = strings.TrimSpace(s)
+	return strings.TrimSpace(s)
+}
+
+// extractJSONObject is the tolerant extractor of the authoring validator: it
+// takes everything from the first "{" to the last "}", so stray prose around
+// the object does not matter. Not for verdicts that gate anything — see
+// extractSingleJSONObject.
+func extractJSONObject(s string) ([]byte, error) {
+	s = stripCodeFence(s)
 	start := strings.Index(s, "{")
 	end := strings.LastIndex(s, "}")
 	if start < 0 || end < 0 || end < start {
 		return nil, errors.New("no JSON object found")
 	}
 	return []byte(s[start : end+1]), nil
+}
+
+// extractSingleJSONObject is the strict extractor for the security audit. After
+// stripping one code fence the reply must be exactly one JSON object: nothing
+// before it, nothing after it. A reply with two objects, or an object followed
+// by more text, is an error rather than a guess at which part is the verdict —
+// a guess could read a clean verdict out of a reply that also says otherwise.
+func extractSingleJSONObject(s string) ([]byte, error) {
+	s = stripCodeFence(s)
+	if !strings.HasPrefix(s, "{") {
+		return nil, errors.New("reply is not a single JSON object")
+	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("reply is not a single JSON object: %w", err)
+	}
+	if rest := strings.TrimSpace(s[dec.InputOffset():]); rest != "" {
+		return nil, errors.New("reply has text after the JSON object")
+	}
+	return raw, nil
 }

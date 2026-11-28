@@ -176,10 +176,12 @@ mcpOAuth:
 audit:
   enabled: true
   interval: 24h          # Go duration: 24h (daily), 168h (weekly)
-  # onChange audits a single skill immediately whenever it is created or
-  # changed (its SKILL.md, metadata, or any attached file), independent of the
-  # scheduled sweep above. Off by default. Uses alertThreshold/alertEmails too,
-  # and also requires ANTHROPIC_API_KEY in the sealed secret.
+  # onChange audits a single skill or agent immediately whenever it is created
+  # or changed (its SKILL.md, metadata, or any attached file), independent of
+  # the scheduled sweep above, and publishes the change only after the check
+  # passes. Off by default. Uses alertThreshold/alertEmails too. Requires
+  # ANTHROPIC_API_KEY in the sealed secret: with onChange true and no key the
+  # backend refuses to start.
   onChange: false
   alertThreshold: 70     # 0-100; alert (and auto-lock) when a skill's risk score >= this
   alertEmails: []        # recipients of threat alerts

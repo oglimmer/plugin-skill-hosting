@@ -19,6 +19,8 @@ import ParamRow from '../ParamRow.vue'
         <li><strong>Subsequent create / delete / restore</strong> — bumps the <strong>major</strong>.</li>
         <li><strong>Update body+description</strong> — bumps the <strong>minor</strong> when the body size changes by more than 30%, otherwise the <strong>patch</strong>.</li>
         <li><strong>Skill file upsert/delete</strong> — bumps the <strong>patch</strong>.</li>
+        <li><strong>Lock / unlock</strong> — bumps the <strong>major</strong> (the skill leaves or returns to git, like a delete or an add).</li>
+        <li><strong>Publish of a gated change</strong> (clean security check or admin approve) — bumps the <strong>patch</strong> when it goes live, on top of the bump at save time.</li>
       </ul>
     </aside>
 
@@ -111,9 +113,10 @@ import ParamRow from '../ParamRow.vue'
         (<code>AUDIT_ON_CHANGE=true</code>), the writes above — create, import,
         update, file writes, restore and revert — save the change but do not
         publish it until its security check passes. The skill object then carries
-        <code>auditPending: true</code>, and <code>auditPendingError</code> when the
-        check failed and the change is held. The last published version stays in
-        git until the check passes.
+        <code>auditPending: true</code> with an <code>auditPendingToken</code> (a uuid
+        that changes with every content change; absent when nothing is pending), and
+        <code>auditPendingError</code> when the check failed and the change is held.
+        The last published version stays in git until the check passes.
       </p>
     </aside>
 
@@ -122,14 +125,23 @@ import ParamRow from '../ParamRow.vue'
       path="/api/plugins/{name}/skills/{skill}/audit-approve"
       summary="Publish a skill's pending or held change without a passed security check. Admin-only."
     >
+      <template #request>
+<pre>{ "token": "&lt;auditPendingToken&gt;" }</pre>
+        <p>
+          <code>token</code> is the skill's <code>auditPendingToken</code> as the admin
+          saw it when reviewing the change. Only that content is published, with a
+          patch bump.
+        </p>
+      </template>
       <template #response>
         <p><code>200 OK</code> with the updated skill object (<code>auditPending: false</code>).</p>
       </template>
       <template #errors>
         <ul class="dev-list">
+          <li><code>400</code> — body or <code>token</code> missing or malformed</li>
           <li><code>403</code> — caller is not an admin</li>
           <li><code>404</code> — plugin or skill not found</li>
-          <li><code>409</code> — the skill has no pending change</li>
+          <li><code>409</code> — the content changed since it was reviewed (the token is no longer the pending one), or the skill has no pending change</li>
         </ul>
       </template>
     </Endpoint>
@@ -144,7 +156,8 @@ import ParamRow from '../ParamRow.vue'
         delete a locked skill directly (a non-admin still gets <code>403</code>), since
         removal can't republish withdrawn content. Locks are set manually by an admin or
         automatically by the <a href="#audit">security audit</a>; only an admin can
-        lock or unlock. Locking does not bump the plugin version.
+        lock or unlock. Locking and unlocking bump the plugin's major version, so
+        installed clients drop or get back the skill on their next update.
       </p>
     </aside>
 

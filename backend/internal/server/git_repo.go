@@ -437,7 +437,16 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 	if err != nil {
 		return err
 	}
-	manifest := a.manifestOf(p, hookFiles)
+	// The userConfig texts are read here, next to the hook files, rather than
+	// taken from p: a caller may hold p from before an approve or withdraw
+	// moved the snapshot, and plugin.json must match the rendered hooks.
+	uc, err := loadHooksUserConfig(ctx, a.DB, p.ID)
+	if err != nil {
+		return err
+	}
+	mp := *p
+	mp.UserConfig, mp.hooksApprovedUserConfig = json.RawMessage(uc.Live), uc.Approved
+	manifest := a.manifestOf(&mp, hookFiles)
 	mb, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
@@ -462,6 +471,16 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 			if s.Locked {
 				continue
 			}
+			// A skill whose stored extra frontmatter fails today's rules (a
+			// "hooks" key saved before it was refused, say) is withdrawn the
+			// same way. Nothing is carried over from prevDir either: the last
+			// published copy may be the very content the rule exists to stop.
+			extra, err := validateSkillExtraFrontmatter(s.ExtraFrontmatter)
+			if err != nil {
+				log.Printf("WARN: plugin %q skill %q withdrawn from git: %v", p.Name, s.Name, err)
+				continue
+			}
+			s.ExtraFrontmatter = extra
 			dir := filepath.Join(skillsRoot, s.Name)
 			if s.AuditPending {
 				if prevDir != "" {
@@ -606,12 +625,17 @@ func writeSkillFileToWorkTree(skillDir string, f SkillFile) error {
 	return os.WriteFile(full, data, 0o644)
 }
 
+// buildSkillMarkdown renders skills/<name>/SKILL.md. name and description are
+// written as proper YAML scalars: a description such as "Use when: …",
+// "[beta] …" or "… #1 …" is not valid (or not the same text) as a plain
+// scalar, and folding every kind of line break first keeps a description from
+// starting a frontmatter key of its own. The extra frontmatter is expected to
+// have passed validateSkillExtraFrontmatter.
 func buildSkillMarkdown(s Skill) string {
 	var b strings.Builder
 	b.WriteString("---\n")
-	b.WriteString("name: " + s.Name + "\n")
-	desc := strings.ReplaceAll(s.Description, "\n", " ")
-	b.WriteString("description: " + desc + "\n")
+	b.WriteString("name: " + yamlScalar(s.Name) + "\n")
+	b.WriteString("description: " + yamlScalar(foldWhitespace(s.Description)) + "\n")
 	if extra := strings.TrimSpace(s.ExtraFrontmatter); extra != "" {
 		b.WriteString(extra)
 		b.WriteString("\n")
@@ -707,7 +731,10 @@ func gitReadOnlyFilter(next http.Handler) http.Handler {
 }
 
 // manifestOf builds the plugin.json a plugin publishes. hookFiles are its hook
-// files: "types" is named only once that file is published.
+// files: "types" is named only once that file is published, and while hooks
+// are published the userConfig is the one approved with them
+// (hooks_user_config.go). The internal repo and the external mirror both
+// render through here.
 func (a *App) manifestOf(p *Plugin, hookFiles []HookFile) pluginManifest {
 	return pluginManifest{
 		Schema:      PluginManifestSchemaURL,
@@ -720,7 +747,7 @@ func (a *App) manifestOf(p *Plugin, hookFiles []HookFile) pluginManifest {
 		License:     p.License,
 		Keywords:    p.Keywords,
 		Repository:  a.pluginRepoURL(p.Name),
-		UserConfig:  userConfigRaw(string(p.UserConfig)),
+		UserConfig:  userConfigRaw(hooksUserConfigOf(p).published(hookFiles)),
 		Types:       publishedTypesPath(p.TypesPath, hookFiles),
 	}
 }

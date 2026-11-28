@@ -106,4 +106,67 @@ describe('PluginDetailView audit gate', () => {
     await vi.advanceTimersByTimeAsync(12000)
     expect(calls).toBe(settled)
   })
+
+  it('sends the token of the item the admin saw', async () => {
+    let body: unknown
+    server.use(
+      http.get('/api/plugins/demo', () =>
+        HttpResponse.json(makePlugin('demo', {
+          skills: [makeSkill('stuck', { auditPending: true, auditPendingError: 'x', auditPendingToken: 'seen-1' })],
+        }))),
+      http.post('/api/plugins/demo/skills/stuck/audit-approve', async ({ request }) => {
+        body = await request.json()
+        return HttpResponse.json(makeSkill('stuck'))
+      }),
+    )
+    await mountView(true)
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'publish unchecked' }))
+    const dialog = await screen.findByRole('dialog')
+    // The dialog points the admin to the pending content.
+    expect(dialog).toHaveTextContent('/plugins/demo/skills/stuck/edit')
+    await fireEvent.click(await screen.findByRole('button', { name: 'Publish unchecked' }))
+    await waitFor(() => expect(body).toEqual({ token: 'seen-1' }))
+  })
+
+  it('a 409 shows that the item changed and reloads it', async () => {
+    let gets = 0
+    let body: unknown
+    server.use(
+      http.get('/api/plugins/demo', () => {
+        gets++
+        return HttpResponse.json(makePlugin('demo', {
+          agents: [makeAgent('stuck', { auditPending: true, auditPendingError: 'x', auditPendingToken: `tok-${gets}` })],
+        }))
+      }),
+      http.post('/api/plugins/demo/agents/stuck/audit-approve', async ({ request }) => {
+        body = await request.json()
+        return HttpResponse.json({ error: 'pending content changed' }, { status: 409 })
+      }),
+    )
+    await mountView(true)
+
+    await fireEvent.click(await screen.findByRole('tab', { name: /agents/ }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'publish unchecked' }))
+    const before = gets
+    await fireEvent.click(await screen.findByRole('button', { name: 'Publish unchecked' }))
+
+    await waitFor(() => expect(body).toEqual({ token: 'tok-1' }))
+    expect(await screen.findByText(/This agent changed after you opened the page/)).toBeInTheDocument()
+    expect(gets).toBeGreaterThan(before)
+  })
+
+  it('disables publish unchecked when the item has no token', async () => {
+    server.use(
+      http.get('/api/plugins/demo', () =>
+        HttpResponse.json(makePlugin('demo', {
+          skills: [makeSkill('old', { auditPending: true, auditPendingToken: undefined })],
+        }))),
+    )
+    await mountView(true)
+
+    const btn = await screen.findByRole('button', { name: 'publish unchecked' })
+    expect(btn).toBeDisabled()
+    expect(btn).toHaveAttribute('title', expect.stringContaining('no token'))
+  })
 })

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -103,23 +104,35 @@ func validateSkillFilePath(p string) (string, error) {
 	return cleaned, nil
 }
 
+// isTextContent is the server's rule for what counts as text: valid UTF-8 with
+// no NUL byte. The security audit reads text in full but cannot read binary
+// files, so this must never be left to the uploader — a script sent as base64
+// with isBinary=true is still a script.
+func isTextContent(data []byte) bool {
+	return utf8.Valid(data) && bytes.IndexByte(data, 0) < 0
+}
+
 // decodeFileContent normalises the upsert payload into raw bytes plus the
 // is_binary flag. IsBinary=true treats Content as base64; otherwise Content is
 // raw UTF-8 and we reject anything that fails the validity check (the client
-// must set IsBinary=true and re-encode as base64).
+// must set IsBinary=true and re-encode as base64). The returned flag is the
+// server's decision (isTextContent), not the caller's: decoded base64 that is
+// text is stored as text. The published bytes are the same either way.
 func decodeFileContent(req *skillFileUpsertReq) (data []byte, binary bool, err error) {
 	if req.IsBinary != nil && *req.IsBinary {
 		data, err = base64.StdEncoding.DecodeString(req.Content)
 		if err != nil {
 			return nil, false, errors.New("invalid base64 content")
 		}
-		return data, true, nil
+		return data, !isTextContent(data), nil
 	}
 	data = []byte(req.Content)
 	if !utf8.Valid(data) {
 		return nil, false, errors.New("content is not valid UTF-8; set isBinary=true and base64-encode")
 	}
-	return data, false, nil
+	// A NUL byte makes it binary under the same rule (and a Postgres text
+	// column could not hold it anyway).
+	return data, !isTextContent(data), nil
 }
 
 // loadSkillFiles returns all files for a skill ordered by path.

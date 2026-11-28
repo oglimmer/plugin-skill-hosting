@@ -25,6 +25,9 @@ type mcpHooksOut struct {
 	Plugin string             `json:"plugin"`
 	Status string             `json:"status" jsonschema:"none, approved (published as is) or pending (waits for an admin)"`
 	Files  []mcpHookFileBrief `json:"files"`
+	// UserConfig is part of the reviewed bundle; texts, not objects, so the
+	// option order survives (see userConfigAny).
+	UserConfig *HooksUserConfigState `json:"userConfig,omitempty" jsonschema:"set when the plugin has hook files: the plugin's userConfig is reviewed with the hooks. status unchanged or changed; approved is the userConfig published with the hooks (JSON text, null while none are published), live the saved one (JSON text). A changed userConfig keeps the hooks pending"`
 }
 
 type mcpHookFileOut struct {
@@ -58,7 +61,8 @@ func (a *App) addToolGetHooks(s *mcp.Server) {
 		Name:  "get_hooks",
 		Title: "Get hooks",
 		Description: "List a plugin's hook files (the files of its hooks/ folder, with hooks/hooks.json as the Claude Code hook config) " +
-			"and whether they are published or wait for admin approval.",
+			"and whether they are published or wait for admin approval. The plugin's userConfig is part of the reviewed bundle: " +
+			"userConfig shows the published and the saved userConfig. Hook files may only run and import files of hooks/.",
 	}, instrumentMCP("get_hooks", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpPluginRefIn) (*mcp.CallToolResult, mcpHooksOut, error) {
 		var zero mcpHooksOut
 		if userFromCtx(ctx) == nil {
@@ -72,11 +76,15 @@ func (a *App) addToolGetHooks(s *mcp.Server) {
 		if err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
-		out := mcpHooksOut{Plugin: p.Name, Status: h.Status, Files: make([]mcpHookFileBrief, 0, len(h.Files))}
+		out := mcpHooksOut{Plugin: p.Name, Status: h.Status, Files: make([]mcpHookFileBrief, 0, len(h.Files)), UserConfig: h.UserConfig}
 		for _, f := range h.Files {
 			out.Files = append(out.Files, mcpHookFileBrief{Path: f.Path, Status: f.Status, SizeBytes: f.SizeBytes})
 		}
-		return okResult(fmt.Sprintf("plugin %q: %d hook file(s), %s", p.Name, len(out.Files), h.Status), out)
+		ucNote := ""
+		if h.UserConfig != nil && h.UserConfig.Status == hooksUserConfigChanged {
+			ucNote = ", userConfig changed"
+		}
+		return okResult(fmt.Sprintf("plugin %q: %d hook file(s), %s%s", p.Name, len(out.Files), h.Status, ucNote), out)
 	}))
 }
 
@@ -119,6 +127,7 @@ func (a *App) addToolUpsertHookFile(s *mcp.Server) {
 		Description: "Create or replace a file in a plugin's hooks/ folder. hooks.json is the Claude Code hook config " +
 			`({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/start.js\""}]}]}}); ` +
 			"other files are the scripts it runs (text only; a file starting with #! is published as executable). " +
+			"A hook may only run and import files of hooks/: every ${CLAUDE_PLUGIN_ROOT} must continue with /hooks/<file> (no ..), and a module's relative imports must stay inside hooks/. " +
 			"The change stays pending, also for an admin caller: hooks are published only after an admin reviews and approves them in the web UI.",
 	}, instrumentMCP("upsert_hook_file", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpsertHookFileIn) (*mcp.CallToolResult, mcpStatusOut, error) {
 		var zero mcpStatusOut

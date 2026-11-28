@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,26 +12,34 @@ import (
 	"time"
 
 	"marketplace/internal/db"
+	"marketplace/internal/semver"
 )
 
 // The audit gate: check first, publish after.
 //
-// With on-change auditing enabled (AUDIT_ON_CHANGE=true and an API key), a new
+// With on-change auditing enabled (AUDIT_ON_CHANGE=true; config refuses it
+// without an API key), a new
 // or changed skill/agent is stored but not published until the security audit
 // has passed it:
 //
 //  1. The write marks the item "audit pending" in the same transaction as the
-//     content change (markAuditPending).
+//     content change (markContentChanged).
 //  2. Rendering (renderPluginInto) never renders a pending item from the
 //     database. It carries the last published copy over instead, so git, the
 //     external mirror and Claude Code keep the old version — or nothing, for a
 //     new item. Everything else in the plugin publishes as usual.
 //  3. The audit runs in the background. A clean verdict clears the pending
-//     state and re-publishes the plugin; a harmful one locks the item.
+//     state, bumps the plugin patch version (the save already bumped it, but
+//     a client that updated in between got that version without the content)
+//     and re-publishes the plugin; a harmful one locks the item, which bumps
+//     the major version.
 //  4. If the check itself fails (the model API is down, the reply cannot be
 //     parsed) the item stays pending — it is held, fail closed. A retry loop
 //     tries again, admins are alerted once, and an admin can approve the change
-//     by hand.
+//     by hand — the change they reviewed, named by its pending token. A
+//     change no check can pass (binary files, more text than
+//     auditItemTextCeiling) is held the same way but not retried: it waits
+//     for an admin or a further change.
 //
 // With the gate off nothing is ever marked pending and publishing is immediate,
 // exactly as before.
@@ -49,7 +59,9 @@ var (
 
 // auditGateEnabled reports whether changes are held back until audited. It is
 // the same condition as on-change auditing: without the audit there is nothing
-// that could ever release a pending item.
+// that could ever release a pending item. A missing API key never turns it off
+// (config refuses to start in that case), so nothing is ever released because
+// the key is missing.
 func (a *App) auditGateEnabled() bool {
 	return a.auditOnChangeEnabled()
 }
@@ -63,18 +75,30 @@ func auditTable(kind string) string {
 	return "skills"
 }
 
-// markAuditPending flags a skill or agent as not yet audited. It must run in
-// the same transaction as the content write: marking after the commit would
-// leave a window in which a concurrent materialize publishes the new content.
-// A fresh token is written every time, which invalidates any check still
-// running against the previous content. No-op while the gate is off.
-func (a *App) markAuditPending(ctx context.Context, tx db.Exec, kind, id string) error {
+// markContentChanged is called for every write that changes what a skill or
+// agent says (create, edit, supporting file, restore, revert), in the same
+// transaction as the content write. It is the one place for the bookkeeping
+// every such write needs, so a new write path cannot forget part of it:
+//
+//   - It clears audit_lock_suppressed. An admin unlock acknowledges the
+//     content the audit flagged, not whatever the item says later; new content
+//     must be lockable again.
+//   - With the gate on, it flags the item as not yet audited. Marking after
+//     the commit would leave a window in which a concurrent materialize
+//     publishes the new content. A fresh token is written every time, which
+//     invalidates any check still running against the previous content, and
+//     the hold reason of the previous content is cleared.
+func (a *App) markContentChanged(ctx context.Context, tx db.Exec, kind, id string) error {
 	if !a.auditGateEnabled() {
-		return nil
+		_, err := tx.ExecContext(ctx, `
+			UPDATE `+auditTable(kind)+` SET audit_lock_suppressed = FALSE WHERE id = $1
+		`, id)
+		return err
 	}
 	_, err := tx.ExecContext(ctx, `
 		UPDATE `+auditTable(kind)+`
-		SET audit_pending_token = gen_random_uuid(), audit_pending_at = now(), audit_pending_error = ''
+		SET audit_lock_suppressed = FALSE,
+		    audit_pending_token = gen_random_uuid(), audit_pending_at = now(), audit_pending_error = ''
 		WHERE id = $1
 	`, id)
 	return err
@@ -84,16 +108,24 @@ func (a *App) markAuditPending(ctx context.Context, tx db.Exec, kind, id string)
 // token t was loaded with is still current. It reports whether it did: false
 // means the content changed while the check ran, and a newer check owns it.
 func (a *App) clearAuditPending(ctx context.Context, t auditTarget) (bool, error) {
-	res, err := a.DB.ExecContext(ctx, `
-		UPDATE `+auditTable(t.Kind)+`
-		SET audit_pending_token = NULL, audit_pending_at = NULL, audit_pending_error = ''
-		WHERE id = $1 AND audit_pending_token = $2::uuid
-	`, t.itemID(), t.PendingToken)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	_, cleared, err := a.releaseAuditPending(ctx, t.Kind, t.itemID(), t.PendingToken)
+	return cleared, err
+}
+
+// releaseAuditPending clears the pending state of one item if its token is
+// still token, and bumps the plugin patch version in the same transaction. The
+// version was already bumped when the change was saved, but a client that
+// updated between the save and now got that version without the content (git
+// still served the old copy), and would never pull again. It returns the id
+// of the plugin that holds the item and whether it released anything.
+func (a *App) releaseAuditPending(ctx context.Context, kind, id, token string) (string, bool, error) {
+	return a.itemStateChange(ctx, kind, id, semver.BumpPatch, func(tx *sql.Tx) (bool, error) {
+		return rowsChanged(tx.ExecContext(ctx, `
+			UPDATE `+auditTable(kind)+`
+			SET audit_pending_token = NULL, audit_pending_at = NULL, audit_pending_error = ''
+			WHERE id = $1 AND audit_pending_token = $2::uuid
+		`, id, token))
+	})
 }
 
 // setAuditPendingError records why the last check attempt failed, turning a
@@ -117,7 +149,11 @@ func (a *App) alertAuditHold(t auditTarget, checkErr string) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "A change to %s on %s could not be security-checked, so it is NOT published.\n\n", t.label(), a.Cfg.MarketplaceName)
 	fmt.Fprintf(&sb, "Reason: %s\n\n", checkErr)
-	sb.WriteString("The last published version stays live. The check is retried automatically.\n")
+	if strings.HasSuffix(checkErr, auditNeedsAdminSuffix) {
+		sb.WriteString("The last published version stays live. No automatic check can pass this change, so it is not retried.\n")
+	} else {
+		sb.WriteString("The last published version stays live. The check is retried automatically.\n")
+	}
 	sb.WriteString("An admin can publish the change without a check on the plugin page.\n")
 	if base := strings.TrimRight(a.Cfg.PublicBaseURL, "/"); base != "" {
 		fmt.Fprintf(&sb, "\n%s/plugins/%s\n", base, t.PluginName)
@@ -188,59 +224,109 @@ func (a *App) retryPendingAudits(ctx context.Context) {
 }
 
 // releaseAllAuditPending clears every pending marker and re-publishes the
-// affected plugins. Used at startup when the gate is off.
+// affected plugins, with a patch bump each (in the same transaction) so
+// installed clients pull the released content. Used at startup when the gate
+// is off.
 func (a *App) releaseAllAuditPending(ctx context.Context) {
-	pluginIDs := map[string]struct{}{}
+	pluginIDs, err := a.releaseAllAuditPendingRows(ctx)
+	if err != nil {
+		log.Printf("ERROR: audit gate: release pending changes: %v", err)
+		return
+	}
+	if len(pluginIDs) == 0 {
+		return
+	}
+	log.Printf("audit gate is off: releasing held changes in %d plugin(s)", len(pluginIDs))
+	for _, id := range pluginIDs {
+		if _, err := a.materializePluginByID(id); err != nil {
+			log.Printf("ERROR: audit gate: publish plugin %s after release: %v", id, err)
+		}
+	}
+}
+
+// releaseAllAuditPendingRows is the database half of releaseAllAuditPending:
+// one transaction that clears every pending marker and bumps the plugins that
+// held one. It returns those plugins' ids.
+func (a *App) releaseAllAuditPendingRows(ctx context.Context) ([]string, error) {
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	seen := map[string]struct{}{}
+	var ids []string
 	for _, table := range []string{"skills", "agents"} {
-		rows, err := a.DB.QueryContext(ctx, `
+		rows, err := tx.QueryContext(ctx, `
 			UPDATE `+table+`
 			SET audit_pending_token = NULL, audit_pending_at = NULL, audit_pending_error = ''
 			WHERE audit_pending_token IS NOT NULL
 			RETURNING plugin_id
 		`)
 		if err != nil {
-			log.Printf("ERROR: audit gate: release pending %s: %v", table, err)
-			continue
+			return nil, err
 		}
 		for rows.Next() {
 			var id string
-			if err := rows.Scan(&id); err == nil {
-				pluginIDs[id] = struct{}{}
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
 			}
 		}
-		if err := rows.Err(); err != nil {
-			log.Printf("ERROR: audit gate: release pending %s: %v", table, err)
-		}
+		err = rows.Err()
 		rows.Close()
-	}
-	if len(pluginIDs) == 0 {
-		return
-	}
-	log.Printf("audit gate is off: releasing held changes in %d plugin(s)", len(pluginIDs))
-	for id := range pluginIDs {
-		plugins, err := a.queryPlugins(ctx, `WHERE p.id = $1 AND p.deleted_at IS NULL`, id)
-		if err != nil || len(plugins) == 0 {
-			continue
-		}
-		if err := a.materializePlugin(ctx, &plugins[0]); err != nil {
-			log.Printf("ERROR: audit gate: publish plugin %q after release: %v", plugins[0].Name, err)
+		if err != nil {
+			return nil, err
 		}
 	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if err := a.bumpPluginsLocked(ctx, tx, ids, semver.BumpPatch); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
-// approveAuditPending is the admin override: publish a pending or held item
-// without a passed check. Reports false when the item was not pending.
-func (a *App) approveAuditPending(ctx context.Context, kind, id string) (bool, error) {
-	res, err := a.DB.ExecContext(ctx, `
-		UPDATE `+auditTable(kind)+`
-		SET audit_pending_token = NULL, audit_pending_at = NULL, audit_pending_error = ''
-		WHERE id = $1 AND audit_pending_token IS NOT NULL
-	`, id)
-	if err != nil {
-		return false, err
+// maxAuditApproveBodyBytes caps the approve request body; it only carries a
+// token.
+const maxAuditApproveBodyBytes = 4 << 10
+
+// auditApproveReq is the body of the audit-approve endpoints. Token is the
+// item's auditPendingToken as the admin saw it when they reviewed the change.
+type auditApproveReq struct {
+	Token string `json:"token"`
+}
+
+// errAuditApproveNoBody is the 400 for a missing or unusable approve body.
+const errAuditApproveNoBody = `send {"token": "<auditPendingToken>"}: the auditPendingToken of the change you reviewed`
+
+// readAuditApproveToken reads and checks the approve body. On failure it
+// writes a 400 and returns false.
+func readAuditApproveToken(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var req auditApproveReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAuditApproveBodyBytes)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body: "+errAuditApproveNoBody)
+		return "", false
 	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		writeErr(w, http.StatusBadRequest, "token is required: "+errAuditApproveNoBody)
+		return "", false
+	}
+	// A token is a uuid. Checking the shape here keeps junk out of the
+	// ::uuid cast, which would otherwise fail as a database error.
+	if !isUUID(token) {
+		writeErr(w, http.StatusBadRequest, "token is not a valid auditPendingToken: "+errAuditApproveNoBody)
+		return "", false
+	}
+	return strings.ToLower(token), true
 }
 
 // handleApproveSkillAudit publishes a skill's pending change without waiting
@@ -254,7 +340,7 @@ func (a *App) handleApproveSkillAudit(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
-	if !a.approveOrRespond(w, r, p, auditKindSkill, s.ID, "skill") {
+	if !a.approveOrRespond(w, r, auditKindSkill, s.ID, "skill") {
 		return
 	}
 	log.Printf("audit gate: admin %s approved pending skill %s/%s without a check", currentUser(r).Username, p.Name, s.Name)
@@ -275,26 +361,41 @@ func (a *App) handleApproveAgentAudit(w http.ResponseWriter, r *http.Request) {
 	if ag == nil {
 		return
 	}
-	if !a.approveOrRespond(w, r, p, auditKindAgent, ag.ID, "agent") {
+	if !a.approveOrRespond(w, r, auditKindAgent, ag.ID, "agent") {
 		return
 	}
 	log.Printf("audit gate: admin %s approved pending agent %s/%s without a check", currentUser(r).Username, p.Name, ag.Name)
 	a.respondWithAgent(w, r, p.ID, ag.Name)
 }
 
-// approveOrRespond clears the pending state and re-publishes the plugin. On
-// failure it writes the HTTP error and returns false.
-func (a *App) approveOrRespond(w http.ResponseWriter, r *http.Request, p *Plugin, kind, id, noun string) bool {
-	ok, err := a.approveAuditPending(r.Context(), kind, id)
+// approveOrRespond is the admin override: it publishes the pending change the
+// admin reviewed without a passed check. The approve is bound to that change:
+// the token from the request must still be the item's pending token, compared
+// in the same UPDATE that releases it, so content saved after the admin read
+// it is never published by this click. The release bumps the plugin patch
+// version, and the plugin is re-published from its fresh row. On failure it
+// writes the HTTP error and returns false.
+func (a *App) approveOrRespond(w http.ResponseWriter, r *http.Request, kind, id, noun string) bool {
+	token, ok := readAuditApproveToken(w, r)
+	if !ok {
+		return false
+	}
+	pluginID, released, err := a.releaseAuditPending(r.Context(), kind, id, token)
 	if err != nil {
 		serverErr(w, r, err, "db error")
 		return false
 	}
-	if !ok {
-		writeErr(w, http.StatusConflict, noun+" has no pending change")
+	if !released {
+		var pending bool
+		if err := a.DB.QueryRowContext(r.Context(),
+			`SELECT audit_pending_token IS NOT NULL FROM `+auditTable(kind)+` WHERE id = $1`, id).Scan(&pending); err == nil && pending {
+			writeErr(w, http.StatusConflict, noun+" changed since you reviewed it: reload and review the new change before publishing it")
+		} else {
+			writeErr(w, http.StatusConflict, noun+" has no pending change any more (it changed since you reviewed it): reload the page")
+		}
 		return false
 	}
-	if err := a.materializePluginDetached(p); err != nil {
+	if _, err := a.materializePluginByID(pluginID); err != nil {
 		writeErr(w, http.StatusInternalServerError, "git materialize: "+err.Error())
 		return false
 	}

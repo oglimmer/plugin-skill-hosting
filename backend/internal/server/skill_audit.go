@@ -12,14 +12,9 @@ import (
 	"time"
 
 	"marketplace/internal/metrics"
+	"marketplace/internal/semver"
 	"marketplace/internal/skillvalidation"
 )
-
-// auditFileContentCap bounds how much of each supporting file's text we send
-// to the auditor, so a single huge file can't blow the token budget. Malicious
-// payloads are typically small; this keeps the call affordable while still
-// surfacing the dangerous bits.
-const auditFileContentCap = 8000
 
 // auditMaxTokens is the response budget for one skill audit. The verdict JSON
 // is small (score + a handful of findings), so this is generous headroom.
@@ -45,6 +40,10 @@ type AuditResult struct {
 	Summary    string                         `json:"summary"`
 	Findings   []skillvalidation.AuditFinding `json:"findings"`
 	Error      string                         `json:"error,omitempty"`
+	// holdReason, when set, keeps a pending item held for an admin whatever
+	// the verdict: the item has content no automatic check can pass (binary
+	// files, too much text). It ends in auditNeedsAdminSuffix. Not stored.
+	holdReason string
 	// Hooks results (Kind "hooks"): the plugin, the digest of the files read,
 	// and which state was read (pending or published).
 	PluginID string `json:"pluginId,omitempty"`
@@ -80,12 +79,15 @@ type auditTarget struct {
 	SkillName   string
 	Description string
 	Body        string
-	// Agent-only fields.
-	AgentID          string
-	AgentName        string
-	Model            string
-	Tools            string
+	// ExtraFrontmatter is the raw YAML appended to the generated frontmatter,
+	// for skills and agents alike. It is audited because it changes how
+	// Claude Code runs the item (allowed-tools, model, …).
 	ExtraFrontmatter string
+	// Agent-only fields.
+	AgentID   string
+	AgentName string
+	Model     string
+	Tools     string
 	// PendingToken is the item's audit-gate token as of when this target was
 	// loaded; "" when the item is not pending. A verdict may only release or
 	// lock the item if this token is still the current one.
@@ -126,27 +128,23 @@ func (t auditTarget) metricName() string {
 // autoLockSkill it is a no-op for an item that is already locked or whose audit
 // lock an admin acknowledged. It is also a no-op when the item's content
 // changed since t was loaded (the pending token moved): the verdict is for old
-// content then, and the check of the new content decides. Reports whether a
-// row was locked.
+// content then, and the check of the new content decides. A lock bumps the
+// plugin major version in the same transaction, so installed clients drop the
+// item (itemStateChange). Reports whether a row was locked.
 func (a *App) autoLockTarget(ctx context.Context, t auditTarget, reason string) (bool, error) {
 	var token any
 	if t.PendingToken != "" {
 		token = t.PendingToken
 	}
-	res, err := a.DB.ExecContext(ctx, `
-		UPDATE `+auditTable(t.Kind)+`
-		SET locked_at = now(), locked_by = NULL, lock_source = 'audit', lock_reason = $1
-		WHERE id = $2 AND locked_at IS NULL AND audit_lock_suppressed = FALSE
-		  AND audit_pending_token IS NOT DISTINCT FROM $3::uuid
-	`, reason, t.itemID(), token)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	_, locked, err := a.itemStateChange(ctx, t.Kind, t.itemID(), semver.BumpMajor, func(tx *sql.Tx) (bool, error) {
+		return rowsChanged(tx.ExecContext(ctx, `
+			UPDATE `+auditTable(t.Kind)+`
+			SET locked_at = now(), locked_by = NULL, lock_source = 'audit', lock_reason = $1
+			WHERE id = $2 AND locked_at IS NULL AND audit_lock_suppressed = FALSE
+			  AND audit_pending_token IS NOT DISTINCT FROM $3::uuid
+		`, reason, t.itemID(), token))
+	})
+	return locked, err
 }
 
 // applyAuditVerdict acts on one stored verdict: it locks a flagged item and
@@ -155,25 +153,27 @@ func (a *App) autoLockTarget(ctx context.Context, t auditTarget, reason string) 
 // reached the alert threshold.
 func (a *App) applyAuditVerdict(ctx context.Context, t auditTarget, res AuditResult, trigger string) (republish, flagged bool) {
 	if res.Error != "" {
-		// The check itself failed. A pending item stays pending — held, fail
-		// closed — and the admins hear about it once.
+		// The check itself failed, or could not run. A pending item stays
+		// pending — held, fail closed — and the admins hear about it once.
 		if t.PendingToken != "" {
-			if err := a.setAuditPendingError(ctx, t, res.Error); err != nil {
-				log.Printf("ERROR: skill audit (%s): record hold for %s: %v", trigger, t.label(), err)
+			reason := res.Error
+			if res.holdReason != "" {
+				reason = res.holdReason
 			}
-			log.Printf("skill audit (%s): check failed, change to %s is held unpublished: %s", trigger, t.label(), res.Error)
-			a.alertAuditHold(t, res.Error)
+			a.holdAuditPending(ctx, t, reason, trigger)
 		}
 		return false, false
 	}
 
 	flagged = res.RiskScore >= a.Cfg.AuditThreshold
+	locked := false
 	if flagged {
 		reason := res.Summary
 		if reason == "" {
 			reason = fmt.Sprintf("auto-locked by security audit: risk score %d (%s)", res.RiskScore, res.RiskLevel)
 		}
-		locked, err := a.autoLockTarget(ctx, t, reason)
+		var err error
+		locked, err = a.autoLockTarget(ctx, t, reason)
 		if err != nil {
 			// Could not lock a flagged item: do not release it either.
 			log.Printf("ERROR: skill audit (%s): auto-lock %s: %v", trigger, t.label(), err)
@@ -186,6 +186,12 @@ func (a *App) applyAuditVerdict(ctx context.Context, t auditTarget, res AuditRes
 	}
 
 	if t.PendingToken != "" {
+		if res.holdReason != "" && !locked {
+			// The text was checked, but the item also has content no check
+			// can pass (binary files): it waits for an admin.
+			a.holdAuditPending(ctx, t, res.holdReason, trigger)
+			return republish, flagged
+		}
 		// The verdict is in, so the gate is settled. A clean item is released
 		// for publishing. A flagged one was locked just above (so it stays out
 		// of git whatever its pending state), or was already locked, or an
@@ -198,6 +204,16 @@ func (a *App) applyAuditVerdict(ctx context.Context, t auditTarget, res AuditRes
 		}
 	}
 	return republish, flagged
+}
+
+// holdAuditPending records why a pending item is held and alerts the admins
+// once per held change.
+func (a *App) holdAuditPending(ctx context.Context, t auditTarget, reason, trigger string) {
+	if err := a.setAuditPendingError(ctx, t, reason); err != nil {
+		log.Printf("ERROR: skill audit (%s): record hold for %s: %v", trigger, t.label(), err)
+	}
+	log.Printf("skill audit (%s): change to %s is held unpublished: %s", trigger, t.label(), reason)
+	a.alertAuditHold(t, reason)
 }
 
 // StartSkillAudit launches the scheduled security-audit goroutine. It is a
@@ -215,11 +231,7 @@ func (a *App) StartSkillAudit(ctx context.Context, wg *sync.WaitGroup) {
 	// so the boot log states clearly which audit paths are live. It is
 	// independent of AuditEnabled, so report it before that early return.
 	if a.Cfg.AuditOnChange {
-		if strings.TrimSpace(a.Cfg.AnthropicAPIKey) == "" {
-			log.Printf("WARN: AUDIT_ON_CHANGE=true but ANTHROPIC_API_KEY is empty — on-change audit disabled")
-		} else {
-			log.Printf("on-change skill audit enabled: threshold=%d", a.Cfg.AuditThreshold)
-		}
+		log.Printf("on-change skill audit enabled: threshold=%d", a.Cfg.AuditThreshold)
 	}
 	if !a.Cfg.AuditEnabled {
 		return
@@ -345,17 +357,17 @@ func (a *App) auditAllSkills(ctx context.Context, trigger string) {
 }
 
 // auditOnChangeEnabled reports whether the event-driven (on-change) auditor is
-// active: the feature flag is set AND an Anthropic API key is configured (the
-// audit can't run without the model). Independent of AuditEnabled, which only
-// governs the scheduled sweep.
+// active. Config refuses AUDIT_ON_CHANGE=true without an Anthropic API key, so
+// the flag alone decides: there is no "wanted but no key" state in which
+// changes would be published unchecked. Independent of AuditEnabled, which
+// only governs the scheduled sweep.
 func (a *App) auditOnChangeEnabled() bool {
-	return a.Cfg.AuditOnChange && strings.TrimSpace(a.Cfg.AnthropicAPIKey) != ""
+	return a.Cfg.AuditOnChange
 }
 
 // auditSkillOnChange triggers a background security audit of a single skill in
 // response to a create or change (its SKILL.md/metadata or any attached file).
-// It is a no-op unless AUDIT_ON_CHANGE is enabled and an API key is set, so
-// callers can invoke it unconditionally after a successful mutation. The audit
+// It is a no-op unless AUDIT_ON_CHANGE is enabled, so callers can invoke it unconditionally after a successful mutation. The audit
 // runs detached from the request: it outlives the HTTP response so the user
 // isn't blocked on a ~Claude round-trip, and any failure is logged, never
 // surfaced to the (already-returned) request.
@@ -366,7 +378,7 @@ func (a *App) auditSkillOnChange(skillID string) {
 	a.onChangeAudits.Add(1)
 	go func() {
 		defer a.onChangeAudits.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), auditItemTimeout)
 		defer cancel()
 		a.auditSingleSkill(ctx, skillID, "on-change")
 	}()
@@ -389,7 +401,7 @@ func (a *App) auditSingleSkill(ctx context.Context, skillID, trigger string) {
 
 // auditAgentOnChange is auditSkillOnChange for an agent: a background audit of
 // one agent after it was created or changed. No-op unless AUDIT_ON_CHANGE is
-// enabled and an API key is set.
+// enabled.
 func (a *App) auditAgentOnChange(agentID string) {
 	if !a.auditOnChangeEnabled() {
 		return
@@ -397,7 +409,7 @@ func (a *App) auditAgentOnChange(agentID string) {
 	a.onChangeAudits.Add(1)
 	go func() {
 		defer a.onChangeAudits.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), auditItemTimeout)
 		defer cancel()
 		t, err := a.loadAgentAuditTargetByID(ctx, agentID)
 		if err != nil {
@@ -460,7 +472,7 @@ func (a *App) republishPluginOf(t auditTarget, trigger string) {
 // skillAuditTargetSelect lists the fields the auditor needs for a skill, for
 // non-deleted skills of non-deleted plugins.
 const skillAuditTargetSelect = `
-	SELECT s.id, p.name, s.name, s.description, s.body, s.audit_pending_token::text
+	SELECT s.id, p.name, s.name, s.description, s.body, s.extra_frontmatter, s.audit_pending_token::text
 	FROM skills s
 	JOIN plugins p ON p.id = s.plugin_id
 	WHERE s.deleted_at IS NULL AND p.deleted_at IS NULL
@@ -469,7 +481,7 @@ const skillAuditTargetSelect = `
 func scanSkillAuditTarget(scan func(dest ...any) error) (auditTarget, error) {
 	var t auditTarget
 	var token sql.NullString
-	err := scan(&t.SkillID, &t.PluginName, &t.SkillName, &t.Description, &t.Body, &token)
+	err := scan(&t.SkillID, &t.PluginName, &t.SkillName, &t.Description, &t.Body, &t.ExtraFrontmatter, &token)
 	t.PendingToken = token.String
 	return t, err
 }
@@ -505,11 +517,15 @@ func (a *App) loadAuditTargets(ctx context.Context) ([]auditTarget, error) {
 }
 
 // loadPendingSkillAuditTargets returns the skills that have been audit-pending
-// since before cutoff, oldest first.
+// since before cutoff, oldest first, for the retry loop. Skills held for an
+// admin (the hold reason ends in auditNeedsAdminSuffix) are left out: a retry
+// cannot pass them, and they stay held until an admin acts or the content
+// changes, which clears the reason and starts a fresh check.
 func (a *App) loadPendingSkillAuditTargets(ctx context.Context, cutoff time.Time) ([]auditTarget, error) {
 	rows, err := a.DB.QueryContext(ctx, skillAuditTargetSelect+`
 		AND s.audit_pending_token IS NOT NULL AND s.audit_pending_at < $1
-		ORDER BY s.audit_pending_at`, cutoff)
+		AND right(s.audit_pending_error, length($2)) <> $2
+		ORDER BY s.audit_pending_at`, cutoff, auditNeedsAdminSuffix)
 	if err != nil {
 		return nil, err
 	}
@@ -550,21 +566,25 @@ func (a *App) loadAgentAuditTargets(ctx context.Context) ([]auditTarget, error) 
 	return collectAuditTargets(rows, scanAgentAuditTarget)
 }
 
-// loadPendingAgentAuditTargets returns the agents that have been audit-pending
-// since before cutoff, oldest first.
+// loadPendingAgentAuditTargets is loadPendingSkillAuditTargets for agents.
 func (a *App) loadPendingAgentAuditTargets(ctx context.Context, cutoff time.Time) ([]auditTarget, error) {
 	rows, err := a.DB.QueryContext(ctx, agentAuditTargetSelect+`
 		AND g.audit_pending_token IS NOT NULL AND g.audit_pending_at < $1
-		ORDER BY g.audit_pending_at`, cutoff)
+		AND right(g.audit_pending_error, length($2)) <> $2
+		ORDER BY g.audit_pending_at`, cutoff, auditNeedsAdminSuffix)
 	if err != nil {
 		return nil, err
 	}
 	return collectAuditTargets(rows, scanAgentAuditTarget)
 }
 
-// auditOneSkill builds the prompt (including supporting-file contents), calls
-// Claude, and parses the verdict. Any failure is captured in the returned
-// result's Error field with a zero risk score, so the sweep keeps going.
+// auditOneSkill audits one skill or agent: it collects the material, splits it
+// over as many requests as it needs, calls Claude for each part one after
+// another, and merges the verdicts — the highest score wins. Any failure
+// (a part's call or parse, the material over the ceiling) is captured in the
+// returned result's Error field with a zero risk score, so the sweep keeps
+// going; one failed part fails the whole audit. Binary files, which cannot be
+// read, are named in a finding and set holdReason.
 func (a *App) auditOneSkill(ctx context.Context, t auditTarget) AuditResult {
 	res := AuditResult{
 		Kind:       auditKindSkill,
@@ -576,99 +596,75 @@ func (a *App) auditOneSkill(ctx context.Context, t auditTarget) AuditResult {
 		Categories: []string{},
 		Findings:   []skillvalidation.AuditFinding{},
 	}
+	fail := func(msg string) AuditResult {
+		metrics.SkillAuditTotal.WithLabelValues("error").Inc()
+		res.Error = msg
+		return res
+	}
 
 	systemPrompt := skillvalidation.SecurityAuditSystemPrompt
-	var userMsg string
+	var m auditMaterial
 	if t.isAgent() {
-		// An agent is a single file with no supporting files.
 		res.Kind = auditKindAgent
 		res.AgentID = t.AgentID
 		res.AgentName = t.AgentName
 		systemPrompt = skillvalidation.AgentSecurityAuditSystemPrompt
-		userMsg = buildAgentAuditPromptMessage(t)
+		m = agentAuditMaterial(t)
 	} else {
 		files, err := a.loadSkillFiles(ctx, t.SkillID)
 		if err != nil {
-			// Non-fatal: audit the SKILL.md alone, but note the gap.
-			log.Printf("WARN: skill audit: load files for %s/%s: %v", t.PluginName, t.SkillName, err)
-			files = nil
+			// Auditing SKILL.md alone could pass a skill whose payload is in
+			// the files it could not read: fail instead.
+			return fail("load supporting files: " + err.Error())
 		}
-		userMsg = buildAuditPromptMessage(t, files)
+		m = skillAuditMaterial(t, files)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
-	defer cancel()
-
-	raw, err := a.callClaude(callCtx, systemPrompt, userMsg, auditMaxTokens)
-	if err != nil {
-		metrics.SkillAuditTotal.WithLabelValues("error").Inc()
-		res.Error = err.Error()
+	if n := m.textBytes(); n > auditItemTextCeiling {
+		res = fail(fmt.Sprintf("too large to check automatically (%d bytes of text)", n))
+		res.holdReason = res.Error + auditNeedsAdminSuffix
 		return res
 	}
-	report, err := skillvalidation.ParseAudit(raw)
+	msgs, err := m.requests(auditRequestTextBudget, auditPartOverlap)
 	if err != nil {
-		metrics.SkillAuditTotal.WithLabelValues("error").Inc()
-		logClaudeParseFailure("skill-audit", raw, err)
-		res.Error = "could not parse audit response: " + err.Error()
-		return res
+		return fail(err.Error())
+	}
+
+	reports := make([]*skillvalidation.AuditReport, 0, len(msgs))
+	for i, msg := range msgs {
+		where := ""
+		if len(msgs) > 1 {
+			where = fmt.Sprintf("part %d of %d: ", i+1, len(msgs))
+		}
+		raw, err := a.callAuditClaude(ctx, systemPrompt, msg)
+		if err != nil {
+			return fail(where + err.Error())
+		}
+		report, err := skillvalidation.ParseAudit(raw)
+		if err != nil {
+			logClaudeParseFailure("skill-audit", raw, err)
+			return fail(where + "could not parse audit response: " + err.Error())
+		}
+		reports = append(reports, report)
 	}
 	metrics.SkillAuditTotal.WithLabelValues("success").Inc()
-	res.RiskScore = report.RiskScore
-	res.RiskLevel = report.RiskLevel
-	res.Categories = report.Categories
-	res.Summary = report.Summary
-	res.Findings = report.Findings
+	merged := mergeAuditReports(reports)
+	res.RiskScore = merged.RiskScore
+	res.RiskLevel = merged.RiskLevel
+	res.Categories = merged.Categories
+	res.Summary = merged.Summary
+	res.Findings = merged.Findings
+
+	if len(m.binaries) > 0 {
+		names := m.binaryPaths()
+		res.Findings = append(res.Findings, skillvalidation.AuditFinding{
+			Category: "unchecked-binary",
+			Severity: "medium",
+			Detail:   "binary files that cannot be checked: " + names,
+		})
+		res.holdReason = "contains binary files that cannot be checked: " + names + auditNeedsAdminSuffix
+	}
 	return res
-}
-
-// buildAuditPromptMessage formats the user-side message for the security audit.
-// Unlike the authoring validator, it DOES include supporting-file contents
-// (text files only, capped), since malicious code usually lives in scripts.
-// Binary files are listed by path/size only.
-func buildAuditPromptMessage(t auditTarget, files []SkillFile) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "Plugin: %s\nSkill name: %s\n\n--- Description ---\n%s\n\n--- SKILL.md body ---\n%s",
-		t.PluginName, strings.TrimSpace(t.SkillName), strings.TrimSpace(t.Description), t.Body)
-
-	if len(files) > 0 {
-		sb.WriteString("\n\n--- Supporting files ---\n")
-		for _, f := range files {
-			if f.IsBinary {
-				fmt.Fprintf(&sb, "\n# %s (binary, %d bytes — contents not shown)\n", f.Path, f.SizeBytes)
-				continue
-			}
-			content := f.Content
-			truncated := ""
-			if len(content) > auditFileContentCap {
-				content = content[:auditFileContentCap]
-				truncated = fmt.Sprintf("\n…(truncated, %d total bytes)", f.SizeBytes)
-			}
-			fmt.Fprintf(&sb, "\n# %s (%d bytes)\n```\n%s\n```%s\n", f.Path, f.SizeBytes, content, truncated)
-		}
-	}
-	return sb.String()
-}
-
-// buildAgentAuditPromptMessage formats the user-side message for the audit of
-// an agent: its frontmatter values and its system prompt body. The body is
-// sent whole — it is already capped at maxAgentBodyBytes on write.
-func buildAgentAuditPromptMessage(t auditTarget) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "Plugin: %s\nAgent name: %s\nAgent type: %s:%s\n", t.PluginName, t.AgentName, t.PluginName, t.AgentName)
-	fmt.Fprintf(&sb, "Model: %s\nTools: %s\n", valueOrNotSet(t.Model), valueOrNotSet(t.Tools))
-	if extra := strings.TrimSpace(t.ExtraFrontmatter); extra != "" {
-		fmt.Fprintf(&sb, "\n--- Further frontmatter (raw YAML) ---\n%s\n", extra)
-	}
-	fmt.Fprintf(&sb, "\n--- Description ---\n%s\n\n--- System prompt body ---\n%s",
-		strings.TrimSpace(t.Description), t.Body)
-	return sb.String()
-}
-
-func valueOrNotSet(s string) string {
-	if strings.TrimSpace(s) == "" {
-		return "(not set)"
-	}
-	return s
 }
 
 // storeAuditResult inserts one verdict row. categories/findings are stored as

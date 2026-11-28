@@ -32,7 +32,8 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 		Name:  "update_plugin",
 		Title: "Update plugin",
 		Description: "Change a plugin's metadata in .claude-plugin/plugin.json: description, display name, author (name, email, url), homepage, license, keywords, types (a mod's .d.ts) and userConfig (the settings Claude Code asks the user for when they enable the plugin). " +
-			"Only the plugin owner or an admin. Fields left out keep their value. Bumps the version when plugin.json changes (minor for a userConfig change, else patch) and rewrites the git repo.",
+			"Only the plugin owner or an admin. Fields left out keep their value. Bumps the version when plugin.json changes (minor for a userConfig change, else patch) and rewrites the git repo. " +
+			"userConfig is part of the reviewed hooks bundle: on a plugin with published hooks a userConfig change is saved but not published until an admin approves the hooks again (the result says so).",
 	}, instrumentMCP("update_plugin", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdatePluginIn) (*mcp.CallToolResult, mcpStatusOut, error) {
 		var zero mcpStatusOut
 		user := userFromCtx(ctx)
@@ -67,17 +68,25 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 			}
 			return m
 		}
-		updated, err := a.updatePluginMeta(ctx, p, merge)
+		updated, err := a.updatePluginMeta(ctx, p, user, merge)
 		if err != nil {
 			return nil, zero, err
 		}
 		metrics.PluginMutationsTotal.WithLabelValues("update", "success").Inc()
+		note := ""
+		if updated.UserConfigPendingHooksReview {
+			note = " — " + userConfigHeldNote
+		}
 		return okResult(
-			fmt.Sprintf("updated plugin %q (now v%s)", updated.Name, updated.Version),
-			mcpStatusOut{OK: true, Version: updated.Version, Message: "plugin updated"},
+			fmt.Sprintf("updated plugin %q (now v%s)%s", updated.Name, updated.Version, note),
+			mcpStatusOut{OK: true, Version: updated.Version, Message: "plugin updated" + note},
 		)
 	}))
 }
+
+// userConfigHeldNote tells a caller that the saved userConfig is not in
+// plugin.json yet: it waits for the hooks review.
+const userConfigHeldNote = "userConfig saved, not published yet: this plugin has approved hooks, so plugin.json keeps the approved userConfig until an admin approves the hooks again"
 
 // userConfigAny returns the stored userConfig for an MCP result as JSON
 // text, "" when the plugin has no options. Text, not an object: the MCP SDK

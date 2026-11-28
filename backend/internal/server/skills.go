@@ -34,7 +34,7 @@ func (a *App) loadSkillsForPlugin(ctx context.Context, pluginID string) ([]Skill
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token IS NOT NULL, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -54,7 +54,7 @@ func (a *App) loadDeletedSkillsForPlugin(ctx context.Context, pluginID string) (
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token IS NOT NULL, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -79,6 +79,7 @@ func (a *App) querySkills(ctx context.Context, query string, args ...interface{}
 		var deletedAt sql.NullTime
 		var lockedAt sql.NullTime
 		var lockedBy, lockedByName, lockSource sql.NullString
+		var auditPendingToken sql.NullString
 		var auditPendingAt sql.NullTime
 		if err := rows.Scan(&s.ID, &s.PluginID, &s.Name, &s.Description, &s.Body, &s.ExtraFrontmatter,
 			&s.CreatedAt, &s.UpdatedAt,
@@ -86,9 +87,11 @@ func (a *App) querySkills(ctx context.Context, query string, args ...interface{}
 			&updatedBy, &updatedByName,
 			&deletedAt, &deletedBy, &deletedByName,
 			&lockedAt, &lockedBy, &lockedByName, &lockSource, &s.LockReason,
-			&s.AuditPending, &auditPendingAt, &s.AuditPendingError); err != nil {
+			&auditPendingToken, &auditPendingAt, &s.AuditPendingError); err != nil {
 			return nil, err
 		}
+		s.AuditPending = auditPendingToken.Valid
+		s.AuditPendingToken = auditPendingToken.String
 		if auditPendingAt.Valid {
 			t := auditPendingAt.Time
 			s.AuditPendingAt = &t
@@ -138,6 +141,10 @@ func (a *App) querySkills(ctx context.Context, query string, args ...interface{}
 			v := lockSource.String
 			s.LockSource = &v
 		}
+		if _, err := validateSkillExtraFrontmatter(s.ExtraFrontmatter); err != nil {
+			s.FrontmatterInvalid = true
+			s.FrontmatterError = err.Error()
+		}
 		skills = append(skills, s)
 	}
 	return skills, rows.Err()
@@ -152,7 +159,7 @@ func (a *App) loadActiveSkill(ctx context.Context, pluginID, name string) (*Skil
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token IS NOT NULL, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -178,7 +185,7 @@ func (a *App) loadSkillByID(ctx context.Context, id string) (*Skill, error) {
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token IS NOT NULL, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -216,13 +223,24 @@ func (a *App) recordSkillVersion(ctx context.Context, tx db.Exec, skillID, actio
 	if err := snapshotSkillFiles(ctx, tx, versionID, skillID); err != nil {
 		return err
 	}
-	// Audit gate: every action that puts new or changed content in front of
-	// users marks the skill pending in the same transaction as the content
-	// write, so no materialize can ever see unchecked content as publishable.
-	// delete and move do not change what the skill says, so they don't.
+	// Every action that puts new or changed content in front of users goes
+	// through markContentChanged in the same transaction as the content write:
+	// it ends an admin's lock suppression (that acknowledged the old content)
+	// and, with the audit gate on, marks the skill pending so no materialize
+	// can ever see unchecked content as publishable. delete and move do not
+	// change what the skill says, so they don't.
 	switch action {
 	case "create", "update", "restore", "revert":
-		return a.markAuditPending(ctx, tx, auditKindSkill, skillID)
+		// The editor becomes the skill's updated_by, also for a supporting
+		// file write, which does not touch the skills row otherwise. With the
+		// gate on, updated_by names who made the pending change: besides the
+		// admins, the one user who may read it over MCP before it is checked.
+		if editedBy != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE skills SET updated_by = $1 WHERE id = $2`, editedBy, skillID); err != nil {
+				return err
+			}
+		}
+		return a.markContentChanged(ctx, tx, auditKindSkill, skillID)
 	}
 	return nil
 }
@@ -283,6 +301,11 @@ func (a *App) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 	extra := ""
 	if req.ExtraFrontmatter != nil {
 		extra = *req.ExtraFrontmatter
+	}
+	extra, err = validateSkillExtraFrontmatter(extra)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	tx, err := a.DB.BeginTx(r.Context(), nil)
@@ -370,10 +393,18 @@ func (a *App) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Omitting extraFrontmatter from the payload preserves the existing value;
-	// explicitly sending "" clears it.
+	// explicitly sending "" clears it. The kept value is validated too: a
+	// stored value that no longer passes
+	// (e.g. one carrying "hooks" from before the rule) must be fixed by the
+	// edit, not silently written back.
 	extra := existing.ExtraFrontmatter
 	if req.ExtraFrontmatter != nil {
 		extra = *req.ExtraFrontmatter
+	}
+	extra, err := validateSkillExtraFrontmatter(extra)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	tx, err := a.DB.BeginTx(r.Context(), nil)
@@ -390,8 +421,7 @@ func (a *App) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := tx.ExecContext(r.Context(), `
 		UPDATE skills SET description = $1, body = $2, extra_frontmatter = $3,
-		                  updated_at = now(), updated_by = $4,
-		                  audit_lock_suppressed = FALSE
+		                  updated_at = now(), updated_by = $4
 		WHERE id = $5
 	`, req.Description, req.Body, extra, user.ID, existing.ID); err != nil {
 		serverErr(w, r, err, "db error")
@@ -634,6 +664,12 @@ func (a *App) handleRestoreSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cannot restore: "+err.Error())
 		return
 	}
+	// Likewise the stored extra frontmatter may predate its rules (hooks in
+	// particular). Restoring it would bring it back unreviewed.
+	if _, err := validateSkillExtraFrontmatter(extra); err != nil {
+		writeErr(w, http.StatusBadRequest, "cannot restore: "+err.Error())
+		return
+	}
 
 	tx, err := a.DB.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -801,6 +837,13 @@ func (a *App) handleRevertSkill(w http.ResponseWriter, r *http.Request) {
 	// The snapshot predates the description limit, so it may not satisfy it.
 	// Refuse rather than revert to a state the marketplace sync would drop.
 	if err := validateSkillDescription(targetDesc); err != nil {
+		writeErr(w, http.StatusBadRequest, "cannot revert: "+err.Error())
+		return
+	}
+	// An old version may carry extra frontmatter the current rules refuse,
+	// such as "hooks"; reverting must not bring that back.
+	targetExtra, err = validateSkillExtraFrontmatter(targetExtra)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "cannot revert: "+err.Error())
 		return
 	}
