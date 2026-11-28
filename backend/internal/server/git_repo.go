@@ -37,12 +37,15 @@ const PluginManifestSchemaURL = "https://json.schemastore.org/claude-code-plugin
 type pluginManifest struct {
 	Schema      string             `json:"$schema,omitempty"`
 	Name        string             `json:"name"`
+	DisplayName string             `json:"displayName,omitempty"`
 	Description string             `json:"description,omitempty"`
 	Version     string             `json:"version,omitempty"`
 	Author      *marketplaceAuthor `json:"author,omitempty"`
 	Homepage    string             `json:"homepage,omitempty"`
 	License     string             `json:"license,omitempty"`
+	Keywords    []string           `json:"keywords,omitempty"`
 	Repository  string             `json:"repository,omitempty"`
+	UserConfig  json.RawMessage    `json:"userConfig,omitempty"`
 }
 
 func (a *App) repoPath(name string) string {
@@ -383,16 +386,20 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 	manifest := pluginManifest{
 		Schema:      PluginManifestSchemaURL,
 		Name:        p.Name,
+		DisplayName: p.DisplayName,
 		Description: p.Description,
 		Version:     p.Version,
+		Author:      manifestAuthorOf(p),
 		Homepage:    p.Homepage,
 		License:     p.License,
+		Keywords:    p.Keywords,
 		Repository:  a.pluginRepoURL(p.Name),
+		UserConfig:  userConfigRaw(string(p.UserConfig)),
 	}
-	if p.AuthorName != "" || p.AuthorEmail != "" {
-		manifest.Author = &marketplaceAuthor{Name: p.AuthorName, Email: p.AuthorEmail}
+	mb, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
 	}
-	mb, _ := json.MarshalIndent(manifest, "", "  ")
 	if err := os.WriteFile(filepath.Join(manifestDir, "plugin.json"), append(mb, '\n'), 0o644); err != nil {
 		return err
 	}

@@ -91,6 +91,11 @@ type PluginHooks struct {
 	Files  []HookFile `json:"files"`
 	// Published reports whether git holds any hook file now.
 	Published bool `json:"published"`
+	// Modules are the mod modules the live hooks.json names (paths relative
+	// to hooks/); MissingModules those of them that are not live files. A
+	// bundle with a missing module cannot be approved.
+	Modules        []string `json:"modules,omitempty"`
+	MissingModules []string `json:"missingModules,omitempty"`
 
 	// Security scan (hook_audit.go), set by the REST/MCP read paths. Audit is
 	// the newest verdict for exactly Digest; nil when that state was never
@@ -114,6 +119,7 @@ var (
 	errHooksStale          = errors.New("the hooks changed since you loaded them: reload and review them again")
 	errHooksNothingPending = errors.New("the hooks have no change waiting for approval")
 	errHooksNotPublished   = errors.New("no hooks are published")
+	errHooksModuleMissing  = errors.New("hooks.json names a mod module that is not in the hook files: add it before you approve")
 )
 
 // hooksAuditBlock refuses an approve that needs an override: the scan of the
@@ -171,7 +177,11 @@ func buildPluginHooks(files []HookFile) *PluginHooks {
 		if f.approved != nil {
 			out.Published = true
 		}
+		if f.Path == hooksConfigPath && f.Content != nil {
+			out.Modules = hookModulesOf(*f.Content)
+		}
 	}
+	out.MissingModules = missingHookModules(files)
 	return out
 }
 
@@ -227,18 +237,27 @@ func validateHookFileContent(p, content string) error {
 
 var hookEventRe = regexp.MustCompile(`^[A-Z][A-Za-z]{1,63}$`)
 
-// hookRequiredField names the field each hook type must set.
-var hookRequiredField = map[string]string{
-	"command": "command",
-	"prompt":  "prompt",
-	"agent":   "prompt",
-	"http":    "url",
+// hookRequiredFields names the fields each hook type must set.
+var hookRequiredFields = map[string][]string{
+	"command":  {"command"},
+	"prompt":   {"prompt"},
+	"agent":    {"prompt"},
+	"http":     {"url"},
+	"mcp_tool": {"server", "tool"},
+}
+
+// modExtensions are the file types Claude Code loads as a mod module.
+var modExtensions = map[string]bool{
+	".js": true, ".mjs": true, ".cjs": true, ".jsx": true,
+	".ts": true, ".mts": true, ".cts": true, ".tsx": true,
 }
 
 // validateHooksJSON checks the shape Claude Code expects:
 //
-//	{"description": "...", "hooks": {"<Event>": [{"matcher": "...", "hooks": [{"type": "command", "command": "..."}]}]}}
+//	{"description": "...", "hooks": {"<Event>": [{"matcher": "...", "hooks": [{"type": "command", "command": "..."}]}]}, "modules": ["./register.ts"]}
 //
+// "modules" makes the plugin a mod: Claude Code loads the one module it names
+// (relative to hooks.json, so a file of this hooks/ folder) into the session.
 // It checks the structure, not the meaning of each hook: unknown keys inside
 // a hook are allowed so newer Claude Code options keep working. Whatever the
 // file says, an admin reads it before it is published.
@@ -252,8 +271,8 @@ func validateHooksJSON(content string) error {
 		return errors.New("hooks.json has data after the JSON object")
 	}
 	for k := range doc {
-		if k != "hooks" && k != "description" {
-			return fmt.Errorf("hooks.json: unknown top-level key %q (allowed: hooks, description)", k)
+		if k != "hooks" && k != "description" && k != "modules" {
+			return fmt.Errorf("hooks.json: unknown top-level key %q (allowed: hooks, modules, description)", k)
 		}
 	}
 	if raw, ok := doc["description"]; ok {
@@ -262,9 +281,17 @@ func validateHooksJSON(content string) error {
 			return errors.New(`hooks.json: "description" must be a string`)
 		}
 	}
+	if raw, ok := doc["modules"]; ok {
+		if _, err := parseHookModules(raw); err != nil {
+			return err
+		}
+	}
 	raw, ok := doc["hooks"]
 	if !ok {
-		return errors.New(`hooks.json needs a "hooks" object`)
+		if _, isMod := doc["modules"]; isMod {
+			return nil
+		}
+		return errors.New(`hooks.json needs a "hooks" object (or "modules" for a mod)`)
 	}
 	var events map[string][]json.RawMessage
 	if err := json.Unmarshal(raw, &events); err != nil {
@@ -298,20 +325,107 @@ func validateHooksJSON(content string) error {
 	return nil
 }
 
+// parseHookModules reads the "modules" value of hooks.json and returns each
+// module's path relative to hooks/. Claude Code loads one module per plugin.
+func parseHookModules(raw json.RawMessage) ([]string, error) {
+	var mods []string
+	if err := json.Unmarshal(raw, &mods); err != nil {
+		return nil, errors.New(`hooks.json: "modules" must be a list with one path, e.g. ["./register.ts"]`)
+	}
+	if len(mods) != 1 {
+		return nil, fmt.Errorf(`hooks.json: "modules" must list exactly one path (it lists %d)`, len(mods))
+	}
+	out := make([]string, 0, len(mods))
+	for _, m := range mods {
+		rel, ok := strings.CutPrefix(m, "./")
+		if !ok {
+			return nil, fmt.Errorf(`hooks.json: module %q must start with "./" (it is relative to hooks.json)`, m)
+		}
+		p, err := validateHookFilePath(rel)
+		if err != nil {
+			return nil, fmt.Errorf("hooks.json: module %q: %v", m, err)
+		}
+		if p == hooksConfigPath {
+			return nil, fmt.Errorf("hooks.json: module %q cannot be hooks.json itself", m)
+		}
+		if !modExtensions[strings.ToLower(path.Ext(p))] {
+			return nil, fmt.Errorf("hooks.json: module %q must be a .js, .mjs, .cjs, .jsx, .ts, .mts, .cts or .tsx file", m)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// hookModulesOf returns the module paths (relative to hooks/) that a
+// hooks.json text names, or nil when it names none or does not parse.
+func hookModulesOf(content string) []string {
+	var doc struct {
+		Modules json.RawMessage `json:"modules"`
+	}
+	if json.Unmarshal([]byte(content), &doc) != nil || len(doc.Modules) == 0 {
+		return nil
+	}
+	mods, err := parseHookModules(doc.Modules)
+	if err != nil {
+		return nil
+	}
+	return mods
+}
+
+// missingHookModules lists the modules the live hooks.json names that are not
+// live files of the bundle. Such a bundle would fail to load in Claude Code.
+func missingHookModules(files []HookFile) []string {
+	live := map[string]bool{}
+	var config *string
+	for _, f := range files {
+		if f.Content == nil {
+			continue
+		}
+		live[f.Path] = true
+		if f.Path == hooksConfigPath {
+			config = f.Content
+		}
+	}
+	if config == nil {
+		return nil
+	}
+	var missing []string
+	for _, m := range hookModulesOf(*config) {
+		if !live[m] {
+			missing = append(missing, m)
+		}
+	}
+	return missing
+}
+
 func validateHookEntry(h map[string]json.RawMessage) error {
 	var typ string
 	if err := json.Unmarshal(h["type"], &typ); err != nil || typ == "" {
-		return errors.New(`"type" is required (command, prompt, agent or http)`)
+		return errors.New(`"type" is required (command, prompt, agent, http or mcp_tool)`)
 	}
-	field, ok := hookRequiredField[typ]
+	fields, ok := hookRequiredFields[typ]
 	if !ok {
-		return fmt.Errorf("unknown type %q (allowed: command, prompt, agent, http)", typ)
+		return fmt.Errorf("unknown type %q (allowed: command, prompt, agent, http, mcp_tool)", typ)
 	}
-	var v string
-	if err := json.Unmarshal(h[field], &v); err != nil || strings.TrimSpace(v) == "" {
-		return fmt.Errorf("a %s hook needs a non-empty %q string", typ, field)
+	for _, field := range fields {
+		var v string
+		if err := json.Unmarshal(h[field], &v); err != nil || strings.TrimSpace(v) == "" {
+			return fmt.Errorf("a %s hook needs a non-empty %q string", typ, field)
+		}
 	}
-	if typ == "http" {
+	switch typ {
+	case "command":
+		// Claude Code refuses ${user_config.*} in a shell-form command (the
+		// value would be pasted into a shell line). The exec form ("args")
+		// may use it; a shell command reads $CLAUDE_PLUGIN_OPTION_<KEY>.
+		var cmd string
+		_ = json.Unmarshal(h["command"], &cmd)
+		if _, hasArgs := h["args"]; !hasArgs && strings.Contains(cmd, "${user_config.") {
+			return errors.New(`a shell "command" cannot use ${user_config.KEY}: read $CLAUDE_PLUGIN_OPTION_<KEY> instead, or use the exec form with "args"`)
+		}
+	case "http":
+		var v string
+		_ = json.Unmarshal(h["url"], &v)
 		u, err := url.Parse(v)
 		if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil {
 			return errors.New(`"url" must be an absolute https:// URL without credentials`)
@@ -585,6 +699,9 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 	if !hasPendingHook(files) {
 		return errHooksNothingPending
 	}
+	if missing := missingHookModules(files); len(missing) > 0 {
+		return fmt.Errorf("%w: hooks/%s", errHooksModuleMissing, strings.Join(missing, ", hooks/"))
+	}
 	verdict, err := latestHookAudit(ctx, tx, plugin.ID, digest)
 	if err != nil {
 		return err
@@ -840,7 +957,7 @@ func (a *App) handleApproveHooks(w http.ResponseWriter, r *http.Request) {
 	}
 	err := a.approveHooks(r.Context(), p, req.Digest, user, req.Override)
 	var block *hooksAuditBlock
-	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) || errors.As(err, &block) {
+	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) || errors.Is(err, errHooksModuleMissing) || errors.As(err, &block) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}

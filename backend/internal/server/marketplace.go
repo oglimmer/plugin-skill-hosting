@@ -10,6 +10,7 @@ import (
 type marketplaceAuthor struct {
 	Name  string `json:"name,omitempty"`
 	Email string `json:"email,omitempty"`
+	URL   string `json:"url,omitempty"`
 }
 
 type marketplaceSource struct {
@@ -30,6 +31,7 @@ type marketplacePlugin struct {
 	Author      *marketplaceAuthor `json:"author,omitempty"`
 	Homepage    string             `json:"homepage,omitempty"`
 	License     string             `json:"license,omitempty"`
+	Keywords    []string           `json:"keywords,omitempty"`
 	Repository  string             `json:"repository,omitempty"`
 	Source      marketplaceSource  `json:"source"`
 }
@@ -56,7 +58,8 @@ func (a *App) handleMarketplaceJSON(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 
 	rows, err := a.DB.QueryContext(r.Context(), `
-		SELECT p.name, p.description, p.version, p.author_name, p.author_email, p.homepage, p.license
+		SELECT p.name, p.description, p.version, p.author_name, p.author_email, p.author_url,
+		       p.homepage, p.license, p.keywords
 		FROM plugins p WHERE p.deleted_at IS NULL ORDER BY p.name ASC
 	`)
 	if err != nil {
@@ -82,8 +85,8 @@ func (a *App) handleMarketplaceJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for rows.Next() {
-		var name, desc, ver, an, ae, hp, lic string
-		if err := rows.Scan(&name, &desc, &ver, &an, &ae, &hp, &lic); err != nil {
+		var name, desc, ver, an, ae, au, hp, lic, kw string
+		if err := rows.Scan(&name, &desc, &ver, &an, &ae, &au, &hp, &lic, &kw); err != nil {
 			serverErr(w, r, err, "scan error")
 			return
 		}
@@ -100,9 +103,8 @@ func (a *App) handleMarketplaceJSON(w http.ResponseWriter, r *http.Request) {
 				URL:    repoURL,
 			},
 		}
-		if an != "" || ae != "" {
-			mp.Author = &marketplaceAuthor{Name: an, Email: ae}
-		}
+		mp.Author = manifestAuthorOf(&Plugin{AuthorName: an, AuthorEmail: ae, AuthorURL: au})
+		mp.Keywords = parseKeywords(kw)
 		doc.Plugins = append(doc.Plugins, mp)
 	}
 	if err := rows.Err(); err != nil {

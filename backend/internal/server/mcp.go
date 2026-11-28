@@ -69,8 +69,14 @@ type mcpPluginDetail struct {
 	Description string            `json:"description"`
 	Version     string            `json:"version"`
 	OwnerName   string            `json:"ownerName"`
+	DisplayName string            `json:"displayName,omitempty"`
+	AuthorName  string            `json:"authorName,omitempty"`
+	AuthorEmail string            `json:"authorEmail,omitempty"`
+	AuthorURL   string            `json:"authorUrl,omitempty"`
 	License     string            `json:"license"`
 	Homepage    string            `json:"homepage"`
+	Keywords    []string          `json:"keywords"`
+	UserConfig  any               `json:"userConfig,omitempty" jsonschema:"the plugin's userConfig options (settings Claude Code asks for when the plugin is enabled), keyed by option name"`
 	Skills      []mcpSkillSummary `json:"skills"`
 	Agents      []mcpAgentSummary `json:"agents"`
 	MCPServers  []mcpServerDetail `json:"mcpServers"`
@@ -231,6 +237,7 @@ func (a *App) resolveSkill(ctx context.Context, pluginID, name string) (*Skill, 
 func (a *App) registerMCPTools(s *mcp.Server) {
 	a.addToolListPlugins(s)
 	a.addToolGetPlugin(s)
+	a.addToolUpdatePlugin(s)
 	a.addToolGetSkill(s)
 	a.addToolCreateSkill(s)
 	a.addToolUpdateSkill(s)
@@ -301,8 +308,14 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 			Description: p.Description,
 			Version:     p.Version,
 			OwnerName:   p.OwnerName,
+			DisplayName: p.DisplayName,
+			AuthorName:  p.AuthorName,
+			AuthorEmail: p.AuthorEmail,
+			AuthorURL:   p.AuthorURL,
 			License:     p.License,
 			Homepage:    p.Homepage,
+			Keywords:    p.Keywords,
+			UserConfig:  userConfigAny(p.UserConfig),
 			Skills:      make([]mcpSkillSummary, 0, len(skills)),
 			Agents:      []mcpAgentSummary{},
 			MCPServers:  []mcpServerDetail{},

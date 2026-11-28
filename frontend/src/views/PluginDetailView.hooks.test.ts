@@ -220,4 +220,17 @@ describe('PluginDetailView hooks tab', () => {
     await waitFor(() => expect(restored).toBe(true))
     expect(await screen.findByRole('region', { name: 'pending hook changes' })).toBeInTheDocument()
   })
+
+  it('shows a mod module, and blocks approve while it is missing', async () => {
+    hooks = {
+      ...noScan, status: 'pending', digest: 'd1', published: false,
+      files: [hookFile('hooks.json', { content: '{"hooks": {}, "modules": ["./band/register.tsx"]}' })],
+      modules: ['band/register.tsx'],
+      missingModules: ['band/register.tsx'],
+    }
+    await mountView(true)
+    expect(await screen.findByLabelText('mod module')).toHaveTextContent('hooks/band/register.tsx')
+    expect(screen.getByRole('alert')).toHaveTextContent('is not here')
+    expect(await screen.findByRole('button', { name: 'approve and publish' })).toBeDisabled()
+  })
 })

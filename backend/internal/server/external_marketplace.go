@@ -99,8 +99,9 @@ func buildExternalMarketplaceDoc(cfg config.Config, plugins []Plugin) (marketpla
 				Ref:    ref,
 			},
 		}
-		if p.AuthorName != "" || p.AuthorEmail != "" {
-			mp.Author = &marketplaceAuthor{Name: p.AuthorName, Email: p.AuthorEmail}
+		mp.Author = manifestAuthorOf(&p)
+		if len(p.Keywords) > 0 {
+			mp.Keywords = p.Keywords
 		}
 		doc.Plugins = append(doc.Plugins, mp)
 	}

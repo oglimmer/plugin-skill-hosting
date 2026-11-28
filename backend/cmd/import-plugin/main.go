@@ -19,33 +19,48 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
 type pluginManifest struct {
 	Name        string          `json:"name"`
+	DisplayName string          `json:"displayName"`
 	Description string          `json:"description"`
 	Version     string          `json:"version"`
 	Author      *manifestAuthor `json:"author"`
 	Homepage    string          `json:"homepage"`
 	License     string          `json:"license"`
+	Keywords    []string        `json:"keywords"`
+	// UserConfig is kept as raw JSON so the order of the options (the order
+	// Claude Code asks in) survives the trip.
+	UserConfig json.RawMessage `json:"userConfig"`
 	// Hooks is the optional "hooks" field: a path, a list of paths, or an
 	// inline hooks config.
 	Hooks json.RawMessage `json:"hooks"`
+
+	// keys are all top-level keys of plugin.json, for the warnings about
+	// what the marketplace does not import.
+	keys map[string]bool
 }
 
 type manifestAuthor struct {
 	Name  string `json:"name"`
 	Email string `json:"email"`
+	URL   string `json:"url"`
 }
 
 type createPluginReq struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	AuthorName  string `json:"authorName,omitempty"`
-	AuthorEmail string `json:"authorEmail,omitempty"`
-	Homepage    string `json:"homepage,omitempty"`
-	License     string `json:"license,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	DisplayName string          `json:"displayName,omitempty"`
+	AuthorName  string          `json:"authorName,omitempty"`
+	AuthorEmail string          `json:"authorEmail,omitempty"`
+	AuthorURL   string          `json:"authorUrl,omitempty"`
+	Homepage    string          `json:"homepage,omitempty"`
+	License     string          `json:"license,omitempty"`
+	Keywords    []string        `json:"keywords,omitempty"`
+	UserConfig  json.RawMessage `json:"userConfig,omitempty"`
 }
 
 func main() {
@@ -92,12 +107,20 @@ func run(baseURL, token, pluginDir string, hooksOnly bool) error {
 	req := createPluginReq{
 		Name:        manifest.Name,
 		Description: manifest.Description,
+		DisplayName: manifest.DisplayName,
 		Homepage:    manifest.Homepage,
 		License:     manifest.License,
+		Keywords:    manifest.Keywords,
+		UserConfig:  manifest.UserConfig,
 	}
 	if manifest.Author != nil {
 		req.AuthorName = manifest.Author.Name
 		req.AuthorEmail = manifest.Author.Email
+		req.AuthorURL = manifest.Author.URL
+	}
+
+	for _, w := range unsupportedWarnings(manifest, pluginDir) {
+		fmt.Printf("Warning: %s\n", w)
 	}
 
 	if hooksOnly {
@@ -141,7 +164,57 @@ func readManifest(pluginDir string) (*pluginManifest, error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
+	var top map[string]json.RawMessage
+	_ = json.Unmarshal(data, &top)
+	m.keys = map[string]bool{}
+	for k := range top {
+		m.keys[k] = true
+	}
 	return &m, nil
+}
+
+// unsupportedWarnings names the parts of a plugin that this tool does not
+// bring over, so nobody believes an import is complete when it is not.
+func unsupportedWarnings(m *pluginManifest, pluginDir string) []string {
+	var out []string
+	notImported := map[string]string{
+		"agents":       "plugin agents (create them on the plugin page or with the MCP create_agent tool)",
+		"mcpServers":   "MCP servers (add remote servers on the plugin page or with create_mcp_server; stdio servers are not supported)",
+		"commands":     "slash commands (turn them into skills)",
+		"outputStyles": "output styles",
+		"lspServers":   "LSP servers",
+		"channels":     "channels",
+		"workflows":    "workflows",
+		"experimental": "experimental components (themes, monitors, evals)",
+		"dependencies": "plugin dependencies",
+		"engines":      "the Claude Code version range",
+		"types":        "the mod type declarations file (only used for type checking)",
+		"skills":       "extra skill folders (only skills/ is imported)",
+	}
+	keys := make([]string, 0, len(notImported))
+	for k := range notImported {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if m.keys[k] {
+			out = append(out, fmt.Sprintf("plugin.json %q is not imported: %s", k, notImported[k]))
+		}
+	}
+	defaults := []struct{ path, what string }{
+		{"agents", "agents/ is not imported: create the agents on the plugin page or with the MCP create_agent tool"},
+		{".mcp.json", ".mcp.json is not imported: add remote MCP servers on the plugin page or with create_mcp_server"},
+		{"commands", "commands/ is not imported: turn the commands into skills"},
+		{"output-styles", "output-styles/ is not imported"},
+		{".lsp.json", ".lsp.json is not imported"},
+		{"workflows", "workflows/ is not imported"},
+	}
+	for _, d := range defaults {
+		if _, err := os.Stat(filepath.Join(pluginDir, d.path)); err == nil && !m.keys[strings.TrimPrefix(d.path, ".")] {
+			out = append(out, d.what)
+		}
+	}
+	return out
 }
 
 func listSkillDirs(pluginDir string) ([]string, error) {

@@ -295,6 +295,18 @@ async function withdraw() {
       reviewed and approved them — also when an admin writes them.
     </p>
 
+    <p v-if="hooks?.modules?.length" class="hk-mod" aria-label="mod module">
+      this plugin is a <strong>mod</strong>: <code>hooks.json</code> names the module
+      <code v-for="m in hooks.modules" :key="m">hooks/{{ m }}</code>. claude code loads it into every
+      session, with the plugin's settings (<code>userConfig</code>) as its options. review it and every
+      file it imports like a script.
+    </p>
+    <p v-if="hooks?.missingModules?.length" class="hk-warn hk-warn--bad" role="alert">
+      <code>hooks.json</code> names
+      <code v-for="m in hooks.missingModules" :key="m">hooks/{{ m }}</code>, but that file is not here.
+      add it before an admin can approve the hooks.
+    </p>
+
     <ErrorAlert :message="error" />
 
     <form
@@ -315,8 +327,9 @@ async function withdraw() {
       />
       <p class="hk-hint">
         relative to <code>hooks/</code>. <code>hooks.json</code> is the hook config; other files are the
-        scripts it runs (<code>${CLAUDE_PLUGIN_ROOT}/hooks/…</code>). text only; a file starting with
-        <code>#!</code> is published as executable.
+        scripts it runs (<code>${CLAUDE_PLUGIN_ROOT}/hooks/…</code>). a mod adds
+        <code>"modules": ["./register.ts"]</code> to <code>hooks.json</code> and ships that module here.
+        text only; a file starting with <code>#!</code> is published as executable.
       </p>
       <label class="hk-label" for="hook-content">content</label>
       <textarea id="hook-content" v-model="form.content" class="hk-input hk-textarea" rows="18" spellcheck="false"></textarea>
@@ -426,6 +439,8 @@ async function withdraw() {
           v-if="isAdmin"
           type="button"
           :class="['hk-btn', auditBlock ? 'hk-btn--danger' : 'hk-btn--primary']"
+          :disabled="!!hooks?.missingModules?.length"
+          :title="hooks?.missingModules?.length ? 'a module named in hooks.json is missing' : undefined"
           @click="approve"
         >{{ auditBlock ? 'approve anyway' : 'approve and publish' }}</button>
         <span v-else class="hk-hint">an admin must review and approve these changes.</span>
@@ -521,6 +536,18 @@ async function withdraw() {
 .hk-btn--primary:hover { color: var(--bg); background: var(--text); border-color: var(--text); }
 .hk-btn--danger { color: var(--rust); border-color: rgb(var(--rust-rgb) / 0.5); }
 .hk-btn--danger:hover { color: var(--text); background: var(--rust); border-color: var(--rust); }
+.hk-mod {
+  margin: 0 0 18px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-soft);
+  border-left: 2px solid var(--accent);
+  background: var(--bg-2);
+}
+.hk-mod code + code::before,
+.hk-warn code + code::before { content: ', '; }
+.hk-warn--bad { color: var(--rust); }
 .hk-badge {
   display: inline-flex;
   padding: 1px 7px;

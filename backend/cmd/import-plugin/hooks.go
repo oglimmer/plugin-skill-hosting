@@ -30,6 +30,8 @@ type hookUpload struct {
 type hookConfig struct {
 	Description string                       `json:"description,omitempty"`
 	Hooks       map[string][]json.RawMessage `json:"hooks"`
+	// Modules is the mod module ("./path", relative to hooks/hooks.json).
+	Modules []string `json:"modules,omitempty"`
 }
 
 func importHooks(baseURL, token string, m *pluginManifest, pluginDir string) error {
@@ -61,14 +63,16 @@ func collectHooks(m *pluginManifest, pluginDir string) ([]hookUpload, []string, 
 	sources := 0
 	mergedFiles := map[string]bool{} // absolute paths of config files folded into hooks.json
 	var rawDefault []byte            // hooks/hooks.json as written, when it is the only source
+	rebased := false                 // a module path had to be rewritten
 
-	addConfig := func(data []byte, from string) error {
+	// baseDir is the directory a config's module paths are relative to.
+	addConfig := func(data []byte, from, baseDir string) error {
 		var top map[string]json.RawMessage
 		if err := json.Unmarshal(data, &top); err != nil {
 			return fmt.Errorf("%s is not a JSON object: %w", from, err)
 		}
 		for k := range top {
-			if k != "hooks" && k != "description" {
+			if k != "hooks" && k != "description" && k != "modules" {
 				warnings = append(warnings, fmt.Sprintf("%s: key %q is not supported by the marketplace and is dropped", from, k))
 			}
 		}
@@ -79,6 +83,25 @@ func collectHooks(m *pluginManifest, pluginDir string) ([]hookUpload, []string, 
 		if merged.Description == "" {
 			merged.Description = c.Description
 		}
+		for _, mod := range c.Modules {
+			// Rebase the module onto hooks/, where the merged hooks.json lives.
+			abs := filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(mod)))
+			rel, err := filepath.Rel(hooksRoot, abs)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				warnings = append(warnings, fmt.Sprintf("%s: module %q is outside hooks/ and is dropped (only files under hooks/ are uploaded)", from, mod))
+				continue
+			}
+			ref := "./" + filepath.ToSlash(rel)
+			switch {
+			case len(merged.Modules) == 0:
+				merged.Modules = []string{ref}
+			case merged.Modules[0] != ref:
+				warnings = append(warnings, fmt.Sprintf("%s: a second module %q is dropped (Claude Code loads one module per plugin)", from, mod))
+			}
+			if ref != mod || baseDir != hooksRoot {
+				rebased = true
+			}
+		}
 		for ev, groups := range c.Hooks {
 			merged.Hooks[ev] = append(merged.Hooks[ev], groups...)
 		}
@@ -88,7 +111,7 @@ func collectHooks(m *pluginManifest, pluginDir string) ([]hookUpload, []string, 
 
 	defaultPath := filepath.Join(hooksRoot, "hooks.json")
 	if data, err := os.ReadFile(defaultPath); err == nil {
-		if err := addConfig(data, "hooks/hooks.json"); err != nil {
+		if err := addConfig(data, "hooks/hooks.json", hooksRoot); err != nil {
 			return nil, nil, err
 		}
 		rawDefault = data
@@ -102,7 +125,15 @@ func collectHooks(m *pluginManifest, pluginDir string) ([]hookUpload, []string, 
 		return nil, nil, err
 	}
 	if inline != nil {
-		if err := addConfig(inline, `plugin.json "hooks"`); err != nil {
+		// An inline "hooks" object in plugin.json is the bare event map;
+		// a hooks file wraps it in {"hooks": ...}. Accept both.
+		var top map[string]json.RawMessage
+		if json.Unmarshal(inline, &top) == nil {
+			if _, wrapped := top["hooks"]; !wrapped {
+				inline = []byte(`{"hooks": ` + string(inline) + `}`)
+			}
+		}
+		if err := addConfig(inline, `plugin.json "hooks"`, pluginDir); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -115,16 +146,16 @@ func collectHooks(m *pluginManifest, pluginDir string) ([]hookUpload, []string, 
 		if err != nil {
 			return nil, nil, fmt.Errorf("plugin.json names hooks file %q: %w", ref, err)
 		}
-		if err := addConfig(data, ref); err != nil {
+		if err := addConfig(data, ref, filepath.Dir(abs)); err != nil {
 			return nil, nil, err
 		}
 		mergedFiles[abs] = true
 	}
 
 	var uploads []hookUpload
-	if sources > 0 && len(merged.Hooks) > 0 {
+	if sources > 0 && (len(merged.Hooks) > 0 || len(merged.Modules) > 0) {
 		content := string(rawDefault)
-		if sources > 1 || rawDefault == nil || len(warnings) > 0 {
+		if sources > 1 || rawDefault == nil || len(warnings) > 0 || rebased {
 			var buf bytes.Buffer
 			enc := json.NewEncoder(&buf)
 			enc.SetEscapeHTML(false)
@@ -136,6 +167,11 @@ func collectHooks(m *pluginManifest, pluginDir string) ([]hookUpload, []string, 
 		}
 		uploads = append(uploads, hookUpload{path: "hooks.json", content: content})
 		warnings = append(warnings, commandPathWarnings(merged)...)
+		for _, mod := range merged.Modules {
+			if _, err := os.Stat(filepath.Join(hooksRoot, filepath.FromSlash(strings.TrimPrefix(mod, "./")))); err != nil {
+				warnings = append(warnings, fmt.Sprintf("module %s is not a file under hooks/: an admin cannot approve the hooks until it is uploaded", mod))
+			}
+		}
 	}
 
 	// Every other file under hooks/ ships too: the commands run them.

@@ -17,6 +17,11 @@ func TestValidateHooksJSON(t *testing.T) {
 		`{"hooks": {"Stop": [{"hooks": [{"type": "agent", "prompt": "verify"}]}]}}`,
 		`{"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "http", "url": "https://hooks.example.com/x"}]}]}}`,
 		`{"hooks": {"PostToolUse": [{"hooks": [{"type": "http", "url": "http://localhost:8080/x"}]}]}}`,
+		`{"hooks": {"PostToolUse": [{"hooks": [{"type": "mcp_tool", "server": "lint", "tool": "check"}]}]}}`,
+		`{"hooks": {}, "modules": ["./band/register.tsx"]}`,
+		`{"description": "a mod", "modules": ["./register.js"]}`,
+		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node", "args": ["x.js", "${user_config.level}"]}]}]}}`,
+		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo $CLAUDE_PLUGIN_OPTION_LEVEL"}]}]}}`,
 	}
 	for _, c := range ok {
 		if err := validateHooksJSON(c); err != nil {
@@ -26,18 +31,27 @@ func TestValidateHooksJSON(t *testing.T) {
 	bad := map[string]string{
 		`[]`:                                   "not a JSON object",
 		`{"hooks": {}} {}`:                     "data after",
-		`{"hooks": {}, "modules": []}`:         "unknown top-level key",
+		`{"hooks": {}, "other": 1}`:            "unknown top-level key",
+		`{"hooks": {}, "modules": []}`:         "exactly one path",
+		`{"modules": ["./a.js", "./b.js"]}`:    "exactly one path",
+		`{"modules": "./a.js"}`:                "must be a list",
+		`{"modules": ["a.js"]}`:                `must start with "./"`,
+		`{"modules": ["./../x.js"]}`:           "invalid path segment",
+		`{"modules": ["./x.sh"]}`:              "must be a .js",
+		`{"modules": ["./hooks.json"]}`:        "hooks.json itself",
 		`{}`:                                   `needs a "hooks" object`,
 		`{"hooks": []}`:                        "must map event names",
 		`{"hooks": {"bad-event": []}}`:         "not a hook event name",
 		`{"hooks": {"Stop": [{"hooks": []}]}}`: "has no hooks",
-		`{"hooks": {"Stop": [{"matcher": "x", "hooks": [], "extra": 1}]}}`:                      "must be",
-		`{"hooks": {"Stop": [{"hooks": [{"command": "x"}]}]}}`:                                  `"type" is required`,
-		`{"hooks": {"Stop": [{"hooks": [{"type": "shell", "command": "x"}]}]}}`:                 "unknown type",
-		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": " "}]}]}}`:               "non-empty",
-		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "http://evil.example/"}]}]}}`:   "https",
-		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://u:p@x.example/"}]}]}}`: "credentials",
-		`{"description": 3, "hooks": {}}`:                                                       "description",
+		`{"hooks": {"Stop": [{"matcher": "x", "hooks": [], "extra": 1}]}}`:                           "must be",
+		`{"hooks": {"Stop": [{"hooks": [{"command": "x"}]}]}}`:                                       `"type" is required`,
+		`{"hooks": {"Stop": [{"hooks": [{"type": "shell", "command": "x"}]}]}}`:                      "unknown type",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": " "}]}]}}`:                    "non-empty",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "http://evil.example/"}]}]}}`:        "https",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://u:p@x.example/"}]}]}}`:      "credentials",
+		`{"description": 3, "hooks": {}}`:                                                            "description",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "mcp_tool", "server": "lint"}]}]}}`:                 `non-empty "tool"`,
+		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "run ${user_config.x}"}]}]}}`: "CLAUDE_PLUGIN_OPTION",
 	}
 	for c, want := range bad {
 		err := validateHooksJSON(c)
@@ -178,5 +192,26 @@ func TestWriteHooksToWorkTree(t *testing.T) {
 	bad := []HookFile{{Path: "../escape", approved: strp("x")}}
 	if err := writeHooksToWorkTree(t.TempDir(), bad); err == nil {
 		t.Error("invalid stored path rendered")
+	}
+}
+
+func TestMissingHookModules(t *testing.T) {
+	cfg := `{"hooks": {}, "modules": ["./band/register.tsx"]}`
+	files := []HookFile{{Path: "hooks.json", Content: strp(cfg)}}
+	if got := missingHookModules(files); len(got) != 1 || got[0] != "band/register.tsx" {
+		t.Fatalf("missing = %v, want [band/register.tsx]", got)
+	}
+	files = append(files, HookFile{Path: "band/register.tsx", Content: strp("export const register = () => {}")})
+	if got := missingHookModules(files); len(got) != 0 {
+		t.Fatalf("missing = %v, want none", got)
+	}
+	// A module that is only left as a deleted file is missing.
+	files[1].Content = nil
+	if got := missingHookModules(files); len(got) != 1 {
+		t.Fatalf("deleted module: missing = %v, want one", got)
+	}
+	h := buildPluginHooks(files)
+	if len(h.Modules) != 1 || len(h.MissingModules) != 1 {
+		t.Errorf("summary modules=%v missing=%v", h.Modules, h.MissingModules)
 	}
 }

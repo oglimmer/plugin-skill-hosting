@@ -151,7 +151,8 @@ Tools exposed:
 | Tool | Mode | Purpose |
 | --- | --- | --- |
 | `list_plugins` | read | List all active plugins |
-| `get_plugin` | read | Plugin metadata + skill list + agent list + MCP servers (name, type, url) + hooks summary |
+| `get_plugin` | read | Plugin metadata (incl. display name, author, keywords, `userConfig`) + skill list + agent list + MCP servers (name, type, url) + hooks summary |
+| `update_plugin` | write | Change a plugin's metadata: description, display name, author (name, email, url), homepage, license, keywords, `userConfig`. Owner or admin only; fields left out keep their value |
 | `get_skill` | read | A skill's description, SKILL.md body, and file list |
 | `list_skill_files` | read | Paths + sizes of supporting files |
 | `get_skill_file` | read | One file's content; binary returned as base64 |
@@ -513,7 +514,7 @@ For a plugin `my-tools` with two skills `foo` and `bar`:
 ```
 my-tools/
 ├── .claude-plugin/
-│   └── plugin.json          # name, description, version, author, license, homepage
+│   └── plugin.json          # name, displayName, description, version, author, homepage, license, keywords, userConfig
 ├── skills/
 │   ├── foo/
 │   │   └── SKILL.md         # frontmatter (name, description) + body
@@ -579,6 +580,25 @@ The plugin version is bumped only when `.mcp.json` actually changes: publishing 
 
 MCP servers are managed on the plugin page ("mcp servers" tab), through `/api/plugins/{name}/mcp-servers`, and through the MCP tools `create_mcp_server` / `update_mcp_server` / `delete_mcp_server` (`get_plugin` lists them with their `status`). Like agents, servers have no version history: a delete is permanent and is allowed for the plugin owner, an admin, or the server's creator.
 
+### Plugin settings (`userConfig`)
+
+A plugin can declare **settings** that Claude Code asks the user for when they enable the plugin. They are written to `plugin.json` as `userConfig`, in the order they were entered (the order Claude Code asks in). Edit them on the plugin page ("connect" tab → edit → settings), with `PUT /api/plugins/{name}` (`"userConfig": {...}`), or with the MCP tool `update_plugin`.
+
+```json
+"userConfig": {
+  "apiUrl":   { "type": "string",  "title": "API URL", "description": "Where to send results", "default": "https://api.example.com" },
+  "apiToken": { "type": "string",  "title": "API token", "description": "Your personal token", "sensitive": true },
+  "retries":  { "type": "number",  "title": "Retries", "description": "How often to retry", "min": 0, "max": 5, "default": 2 },
+  "verbose":  { "type": "boolean", "title": "Verbose", "description": "Log more", "default": false }
+}
+```
+
+- Types: `string`, `number`, `boolean`, `directory`, `file`. `title` and `description` are required; optional are `required`, `default`, `options` (string choices), `multiple` (a list of strings), `sensitive`, `min`/`max` (numbers).
+- The server checks every option strictly before it reaches git, because Claude Code does not load a plugin whose `userConfig` has an unknown or wrong field. Keys match `[A-Za-z_][A-Za-z0-9_]*` and must differ in more than case.
+- A `sensitive` value is kept in the user's keychain by Claude Code and never reaches this server. A sensitive option cannot have a `default`: it would be public in git.
+- How the values arrive: hooks read `$CLAUDE_PLUGIN_OPTION_<KEY>` (key in upper case); a mod module gets them as its `options`; MCP servers, skills, agents and exec-form hook `args` use `${user_config.KEY}`. A shell-form hook `command` cannot use `${user_config.KEY}` (Claude Code refuses it), so `hooks.json` with that is rejected.
+- A `userConfig` change bumps the plugin minor; any other change to the published `plugin.json` (description, author, license, …) bumps the patch, so installed copies pick it up.
+
 ### Hooks
 
 A plugin can also ship **Claude Code hooks**. They are the files of the plugin's `hooks/` folder: `hooks/hooks.json` is the hook config that Claude Code loads, the other files are the scripts it runs:
@@ -601,7 +621,8 @@ A hook runs a command on the machine of every user who installs the plugin, so h
 - **Every write is pending.** Saving or deleting a hook file never publishes it: not for a non-admin, not for an admin in the web UI or REST, not through MCP. Git keeps the last approved files meanwhile; a file that was never approved is left out.
 - **One reviewed bundle.** An admin approves all hook files together on the plugin page ("hooks" tab), which shows the diff of every pending file. The approve call names the `digest` of the state the admin saw, so a file changed after the review is never approved unseen (`409`). There is deliberately no MCP tool for approving.
 - **Withdraw.** An admin can take every hook file out of git at once (`POST .../hooks/withdraw`), for example when a hook turns out to be harmful. The files stay saved as pending.
-- **Text only.** An admin has to be able to read what they approve: UTF-8 text, max 512 KB per file, 2 MB and 50 files per plugin. A file that starts with `#!` is published with mode `0755`. `hooks.json` is checked for the hook config shape (event → matcher groups → hooks of type `command`, `prompt`, `agent` or `http`; `http` needs an https URL).
+- **Text only.** An admin has to be able to read what they approve: UTF-8 text, max 512 KB per file, 2 MB and 50 files per plugin. A file that starts with `#!` is published with mode `0755`. `hooks.json` is checked for the hook config shape (event → matcher groups → hooks of type `command`, `prompt`, `agent`, `http` or `mcp_tool`; `http` needs an https URL, `mcp_tool` a `server` and a `tool`).
+- **Mods.** `hooks.json` may name a module: `{"hooks": {...}, "modules": ["./band/register.tsx"]}` (one path, relative to `hooks.json`; `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts` or `.tsx`). That makes the plugin a [mod](https://code.claude.com/docs/en/plugins/mods/overview): Claude Code loads the module and the files it imports into every session and passes it the plugin's `userConfig` values. The module and its imports are hook files, so they go through the same review and scan. Approve is refused while the module named in `hooks.json` is not one of the hook files.
 - Pending hooks are listed in the "Waiting to publish" section of the admin audit page, and when SMTP and `AUDIT_ALERT_EMAILS` are configured the alert recipients get an email when a plugin's hooks turn pending (once per review, not per file).
 
 The plugin version is bumped only on approve and withdraw: the first publish and a withdraw bump the major, any other approved change the minor.
@@ -630,9 +651,9 @@ MARKETPLACE_TOKEN=<copy-from-the-home-page> \
 
 What it does:
 
-1. Reads `<dir>/.claude-plugin/plugin.json` and `POST`s the metadata (name, description, author, homepage, license) to `/api/plugins`. The server assigns the version.
+1. Reads `<dir>/.claude-plugin/plugin.json` and `POST`s the metadata (name, display name, description, author with url, homepage, license, keywords, `userConfig`) to `/api/plugins`. The server assigns the version. Parts of the plugin it does not import (agents, `.mcp.json`, commands, output styles, LSP servers, …) are named in a warning.
 2. For each `skills/<name>/` subdirectory, zips it in memory and `POST`s to `/api/plugins/{name}/skills/import` — the same endpoint the web UI's "Import skill" button uses, so the server handles SKILL.md parsing, supporting-file validation, binary detection, and the version snapshot.
-3. Uploads every text file under `hooks/` to `PUT /api/plugins/{name}/hooks/files/<path>`, `hooks.json` last. When `plugin.json` names hook configs in its `hooks` field (a path, a list of paths, or an inline object), they are merged into one `hooks/hooks.json`; the merged config files are not uploaded again. Binary files, and keys the marketplace does not support (e.g. `modules`), are skipped with a warning. The hooks stay pending until an admin approves them.
+3. Uploads every text file under `hooks/` to `PUT /api/plugins/{name}/hooks/files/<path>`, `hooks.json` last. When `plugin.json` names hook configs in its `hooks` field (a path, a list of paths, or an inline object), they are merged into one `hooks/hooks.json`; the merged config files are not uploaded again. A mod's `modules` entry is kept and its path rebased onto `hooks/` (a module outside `hooks/` is dropped with a warning). Binary files, and keys the marketplace does not support, are skipped with a warning. The hooks stay pending until an admin approves them.
 4. The plugin's bare git repo is materialised after the last skill lands, so `git clone` and the marketplace feed pick up the new entry immediately.
 
 The tool is intentionally not idempotent: if a plugin with the same name already exists, the create call fails with `409 plugin name already taken` and the importer aborts before touching any skills. Delete the existing plugin (or rename the incoming one) and re-run, or use `--hooks-only` to add hooks to it.

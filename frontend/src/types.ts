@@ -31,10 +31,17 @@ export interface Plugin {
   name: string
   description: string
   version: string
+  // Human-readable name shown instead of the slug ('' when unset).
+  displayName: string
   authorName: string
   authorEmail: string
+  authorUrl: string
   homepage: string
   license: string
+  keywords: string[]
+  // The manifest's userConfig: the settings Claude Code asks the user for
+  // when they enable the plugin, in the order it asks. {} when none.
+  userConfig: UserConfig
   createdAt: string
   updatedAt: string
   deletedAt?: string
@@ -109,6 +116,26 @@ export interface HookFile {
   approvedByName?: string
 }
 
+export type UserConfigType = 'string' | 'number' | 'boolean' | 'directory' | 'file'
+
+// One userConfig option, as in the Claude Code plugins reference. Hooks read
+// its value as $CLAUDE_PLUGIN_OPTION_<KEY>, a mod module gets it in its
+// options, MCP servers, skills and agents use ${user_config.KEY}.
+export interface UserConfigOption {
+  type: UserConfigType
+  title: string
+  description: string
+  required?: boolean
+  default?: string | number | boolean | string[]
+  options?: string[]
+  multiple?: boolean
+  sensitive?: boolean
+  min?: number
+  max?: number
+}
+
+export type UserConfig = Record<string, UserConfigOption>
+
 export interface PluginHooks {
   status: HooksStatus
   // Names the live state; approve must send it back.
@@ -116,6 +143,10 @@ export interface PluginHooks {
   files: HookFile[]
   // Whether git holds any hook file now.
   published: boolean
+  // The mod module hooks.json names (paths relative to hooks/), and those of
+  // them that are not hook files (then approve is refused).
+  modules?: string[]
+  missingModules?: string[]
   // Security scan: the newest verdict for exactly `digest` (absent when that
   // state was never scanned). auditRequired: approve needs a clean verdict
   // unless the admin overrides. auditRunning: a scan is waiting or running.

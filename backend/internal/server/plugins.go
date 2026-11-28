@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -15,27 +17,39 @@ import (
 )
 
 type createPluginReq struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Version     string `json:"version"`
-	AuthorName  string `json:"authorName"`
-	AuthorEmail string `json:"authorEmail"`
-	Homepage    string `json:"homepage"`
-	License     string `json:"license"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Version     string          `json:"version"`
+	DisplayName string          `json:"displayName"`
+	AuthorName  string          `json:"authorName"`
+	AuthorEmail string          `json:"authorEmail"`
+	AuthorURL   string          `json:"authorUrl"`
+	Homepage    string          `json:"homepage"`
+	License     string          `json:"license"`
+	Keywords    []string        `json:"keywords"`
+	UserConfig  json.RawMessage `json:"userConfig"`
 }
 
+// updatePluginReq: description, author name/email, homepage and license are
+// always replaced (older clients send exactly these). The newer fields are
+// optional: a field left out keeps its current value.
 type updatePluginReq struct {
-	Description string `json:"description"`
-	AuthorName  string `json:"authorName"`
-	AuthorEmail string `json:"authorEmail"`
-	Homepage    string `json:"homepage"`
-	License     string `json:"license"`
+	Description string          `json:"description"`
+	AuthorName  string          `json:"authorName"`
+	AuthorEmail string          `json:"authorEmail"`
+	Homepage    string          `json:"homepage"`
+	License     string          `json:"license"`
+	DisplayName *string         `json:"displayName"`
+	AuthorURL   *string         `json:"authorUrl"`
+	Keywords    *[]string       `json:"keywords"`
+	UserConfig  json.RawMessage `json:"userConfig"`
 }
 
 // pluginSelectColumns lists every column queryPlugins expects, including the
 // deleted-by user join used by the restore UI.
 const pluginSelectColumns = `p.id, p.owner_id, u.username, p.name, p.description, p.version,
 		       p.author_name, p.author_email, p.homepage, p.license,
+		       p.display_name, p.author_url, p.keywords, p.user_config,
 		       p.created_at, p.updated_at,
 		       p.deleted_at, p.deleted_by, du.username`
 
@@ -58,11 +72,18 @@ func (a *App) queryPlugins(ctx context.Context, where string, args ...interface{
 		var p Plugin
 		var deletedAt sql.NullTime
 		var deletedBy, deletedByName sql.NullString
+		var keywords, userConfig string
 		if err := rows.Scan(&p.ID, &p.OwnerID, &p.OwnerName, &p.Name, &p.Description, &p.Version,
 			&p.AuthorName, &p.AuthorEmail, &p.Homepage, &p.License,
+			&p.DisplayName, &p.AuthorURL, &keywords, &userConfig,
 			&p.CreatedAt, &p.UpdatedAt,
 			&deletedAt, &deletedBy, &deletedByName); err != nil {
 			return nil, err
+		}
+		p.Keywords = parseKeywords(keywords)
+		p.UserConfig = json.RawMessage(userConfig)
+		if !json.Valid(p.UserConfig) {
+			p.UserConfig = json.RawMessage("{}")
 		}
 		if deletedAt.Valid {
 			t := deletedAt.Time
@@ -230,6 +251,22 @@ func (a *App) handleCreatePlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	meta := pluginMeta{
+		Description: req.Description,
+		DisplayName: req.DisplayName,
+		AuthorName:  req.AuthorName,
+		AuthorEmail: req.AuthorEmail,
+		AuthorURL:   req.AuthorURL,
+		Homepage:    req.Homepage,
+		License:     req.License,
+		Keywords:    req.Keywords,
+		UserConfig:  string(req.UserConfig),
+	}
+	if err := validatePluginMeta(&meta); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	version, err := a.initialPluginVersion(r.Context(), user.ID)
 	if err != nil {
 		serverErr(w, r, err, "db error")
@@ -238,9 +275,11 @@ func (a *App) handleCreatePlugin(w http.ResponseWriter, r *http.Request) {
 
 	var id string
 	err = a.DB.QueryRowContext(r.Context(), `
-		INSERT INTO plugins (owner_id, name, description, version, author_name, author_email, homepage, license)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id
-	`, user.ID, req.Name, req.Description, version, req.AuthorName, req.AuthorEmail, req.Homepage, req.License).Scan(&id)
+		INSERT INTO plugins (owner_id, name, description, version, author_name, author_email, homepage, license,
+		                     display_name, author_url, keywords, user_config)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id
+	`, user.ID, req.Name, meta.Description, version, meta.AuthorName, meta.AuthorEmail, meta.Homepage, meta.License,
+		meta.DisplayName, meta.AuthorURL, keywordsJSON(meta.Keywords), meta.UserConfig).Scan(&id)
 	if err != nil {
 		respondDBOrConflict(w, r, err, "plugin name already taken")
 		return
@@ -275,29 +314,15 @@ func (a *App) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	req.Description = strings.TrimSpace(req.Description)
-	if req.Description == "" {
-		writeErr(w, http.StatusBadRequest, "description is required")
+	meta := req.toMeta(p)
+	updated, err := a.updatePluginMeta(r.Context(), p, meta)
+	var bad *badRequestError
+	if errors.As(err, &bad) {
+		writeErr(w, http.StatusBadRequest, bad.msg)
 		return
 	}
-	if _, err := a.DB.ExecContext(r.Context(), `
-		UPDATE plugins
-		   SET description = $1,
-		       author_name = $2, author_email = $3,
-		       homepage = $4, license = $5,
-		       updated_at = now()
-		 WHERE id = $6
-	`, req.Description, req.AuthorName, req.AuthorEmail, req.Homepage, req.License, p.ID); err != nil {
-		serverErr(w, r, err, "db error")
-		return
-	}
-	updated, err := a.loadPluginByName(r.Context(), p.Name)
 	if err != nil {
-		serverErr(w, r, err, "db error")
-		return
-	}
-	if err := a.materializePluginDetached(updated); err != nil {
-		writeErr(w, http.StatusInternalServerError, "git materialize: "+err.Error())
+		serverErr(w, r, err, "update plugin")
 		return
 	}
 	skills, err := a.loadSkillsForPlugin(r.Context(), updated.ID)
@@ -395,4 +420,107 @@ func (a *App) handleRestorePlugin(w http.ResponseWriter, r *http.Request) {
 	}
 	metrics.PluginMutationsTotal.WithLabelValues("restore", "success").Inc()
 	writeJSON(w, http.StatusOK, restored)
+}
+
+// toMeta merges the request onto the plugin's current values: the newer,
+// optional fields keep their value when left out.
+func (req updatePluginReq) toMeta(p *Plugin) pluginMeta {
+	m := pluginMeta{
+		Description: req.Description,
+		DisplayName: p.DisplayName,
+		AuthorName:  req.AuthorName,
+		AuthorEmail: req.AuthorEmail,
+		AuthorURL:   p.AuthorURL,
+		Homepage:    req.Homepage,
+		License:     req.License,
+		Keywords:    p.Keywords,
+		UserConfig:  string(p.UserConfig),
+	}
+	if req.DisplayName != nil {
+		m.DisplayName = *req.DisplayName
+	}
+	if req.AuthorURL != nil {
+		m.AuthorURL = *req.AuthorURL
+	}
+	if req.Keywords != nil {
+		m.Keywords = *req.Keywords
+	}
+	if req.UserConfig != nil {
+		m.UserConfig = string(req.UserConfig)
+	}
+	return m
+}
+
+// badRequestError is a validation failure the caller reports as a 400.
+type badRequestError struct{ msg string }
+
+func (e *badRequestError) Error() string { return e.msg }
+
+// updatePluginMeta validates and stores the plugin's manifest metadata, bumps
+// the version when the published plugin.json changes (Claude Code only
+// updates an installed plugin when its version changes: minor for a
+// userConfig change, which asks users for new settings, else patch) and
+// re-materializes git. Shared by REST and MCP.
+func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, m pluginMeta) (*Plugin, error) {
+	if err := validatePluginMeta(&m); err != nil {
+		return nil, &badRequestError{err.Error()}
+	}
+	if m.Description == "" {
+		return nil, &badRequestError{"description is required"}
+	}
+	kind, changed := metaBumpKind(p, &m)
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE plugins
+		   SET description = $1,
+		       author_name = $2, author_email = $3,
+		       homepage = $4, license = $5,
+		       display_name = $6, author_url = $7, keywords = $8, user_config = $9,
+		       updated_at = now()
+		 WHERE id = $10
+	`, m.Description, m.AuthorName, m.AuthorEmail, m.Homepage, m.License,
+		m.DisplayName, m.AuthorURL, keywordsJSON(m.Keywords), m.UserConfig, p.ID); err != nil {
+		return nil, err
+	}
+	if changed {
+		bumped := *p
+		if err := a.bumpAndPersistPluginVersion(ctx, tx, &bumped, kind); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	updated, err := a.loadPluginByName(ctx, p.Name)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.materializePluginDetached(updated); err != nil {
+		return nil, fmt.Errorf("git materialize: %w", err)
+	}
+	return updated, nil
+}
+
+// metaBumpKind reports whether m changes what plugin.json says, and how much.
+func metaBumpKind(p *Plugin, m *pluginMeta) (semver.BumpKind, bool) {
+	if m.UserConfig != normalizedOrEmpty(string(p.UserConfig)) {
+		return semver.BumpMinor, true
+	}
+	same := m.Description == p.Description && m.DisplayName == p.DisplayName &&
+		m.AuthorName == p.AuthorName && m.AuthorEmail == p.AuthorEmail && m.AuthorURL == p.AuthorURL &&
+		m.Homepage == p.Homepage && m.License == p.License &&
+		keywordsJSON(m.Keywords) == keywordsJSON(p.Keywords)
+	return semver.BumpPatch, !same
+}
+
+func normalizedOrEmpty(s string) string {
+	n, err := normalizeUserConfig(json.RawMessage(s))
+	if err != nil {
+		return s
+	}
+	return n
 }

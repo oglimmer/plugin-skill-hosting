@@ -53,7 +53,7 @@ func TestCollectHooksMergesManifestConfigs(t *testing.T) {
 		t.Errorf("merged hooks = %v", cfg.Hooks)
 	}
 	all := strings.Join(warnings, "\n")
-	for _, want := range []string{`"modules"`, "logo.png is binary", "bin/stop"} {
+	for _, want := range []string{"module ./m.tsx is not a file", "logo.png is binary", "bin/stop"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("warnings miss %q:\n%s", want, all)
 		}
@@ -91,5 +91,76 @@ func TestCollectHooksNone(t *testing.T) {
 func TestManifestHookRefsRejectsEscape(t *testing.T) {
 	if _, _, err := manifestHookRefs(json.RawMessage(`"../x.json"`)); err == nil {
 		t.Error("path outside the plugin accepted")
+	}
+}
+
+// ponytail names its mod in a second config next to the default one; the
+// module survives the merge, rebased onto hooks/, and plugin.json's
+// userConfig and author URL reach the create request.
+func TestCollectHooksKeepsModule(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"hooks/claude-hooks.json": `{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "node x.js"}]}]}}`,
+		"hooks/claude-band.json":  `{"hooks": {}, "modules": ["./band/register.tsx"]}`,
+		"hooks/band/register.tsx": "export const register = () => {}\n",
+		"config/mod.json":         `{"modules": ["../hooks/band/register.tsx"]}`,
+		"config/outside.json":     `{"modules": ["./m.ts"]}`,
+	})
+	m := &pluginManifest{Name: "p", Hooks: json.RawMessage(`["./hooks/claude-hooks.json", "./hooks/claude-band.json", "./config/mod.json", "./config/outside.json"]`)}
+	uploads, warnings, err := collectHooks(m, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg hookConfig
+	for _, u := range uploads {
+		if u.path == "hooks.json" {
+			if err := json.Unmarshal([]byte(u.content), &cfg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(cfg.Modules) != 1 || cfg.Modules[0] != "./band/register.tsx" {
+		t.Errorf("modules = %v, want [./band/register.tsx]", cfg.Modules)
+	}
+	if len(cfg.Hooks["SessionStart"]) != 1 {
+		t.Errorf("hooks = %v", cfg.Hooks)
+	}
+	all := strings.Join(warnings, "\n")
+	if !strings.Contains(all, "outside hooks/") {
+		t.Errorf("warnings miss the outside module:\n%s", all)
+	}
+	if strings.Contains(all, "second module") {
+		t.Errorf("the same module named twice is not a second module:\n%s", all)
+	}
+}
+
+func TestCollectHooksInlineBareEventMap(t *testing.T) {
+	dir := t.TempDir()
+	m := &pluginManifest{Name: "p", Hooks: json.RawMessage(`{"Stop": [{"hooks": [{"type": "command", "command": "x"}]}]}`)}
+	uploads, warnings, err := collectHooks(m, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(uploads) != 1 || !strings.Contains(uploads[0].content, `"Stop"`) {
+		t.Fatalf("uploads = %+v, warnings = %v", uploads, warnings)
+	}
+}
+
+func TestUnsupportedWarnings(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		".claude-plugin/plugin.json": `{"name": "p", "outputStyles": "./styles", "lspServers": {}}`,
+		"agents/a.md":                "---\nname: a\n---\n",
+		".mcp.json":                  `{"mcpServers": {}}`,
+	})
+	m, err := readManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(unsupportedWarnings(m, dir), "\n")
+	for _, want := range []string{`"outputStyles"`, `"lspServers"`, "agents/", ".mcp.json"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("warnings miss %q:\n%s", want, all)
+		}
 	}
 }

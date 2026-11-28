@@ -6,6 +6,8 @@ import { api, errMsg, errStatus } from '../api'
 import type { Agent, McpServer, McpServerType, Skill } from '../types'
 import ErrorAlert from '../components/ErrorAlert.vue'
 import PluginHooksTab from '../components/PluginHooksTab.vue'
+import UserConfigEditor from '../components/UserConfigEditor.vue'
+import { envName, fromRows, toRows, type UserConfigRow } from '../userConfig'
 import ErrorView from './ErrorView.vue'
 import { useAuthStore } from '../stores/auth'
 import { usePluginStore } from '../stores/plugins'
@@ -87,11 +89,17 @@ const saving = ref(false)
 const editError = ref('')
 const editForm = ref({
   description: '',
+  displayName: '',
   authorName: '',
   authorEmail: '',
+  authorUrl: '',
   homepage: '',
   license: '',
+  // Comma-separated in the form; a list in the API.
+  keywords: '',
 })
+const editUserConfig = ref<UserConfigRow[]>([])
+const userConfigEntries = computed(() => Object.entries(plugin.value?.userConfig ?? {}))
 
 const isOwner = computed(() =>
   !!(plugin.value && auth.user && plugin.value.ownerId === auth.user.id),
@@ -415,11 +423,15 @@ function startEdit() {
   if (!plugin.value) return
   editForm.value = {
     description: plugin.value.description ?? '',
+    displayName: plugin.value.displayName ?? '',
     authorName: plugin.value.authorName ?? '',
     authorEmail: plugin.value.authorEmail ?? '',
+    authorUrl: plugin.value.authorUrl ?? '',
     homepage: plugin.value.homepage ?? '',
     license: plugin.value.license ?? '',
+    keywords: (plugin.value.keywords ?? []).join(', '),
   }
+  editUserConfig.value = toRows(plugin.value.userConfig)
   editError.value = ''
   editing.value = true
   // Switch to the tab that holds the form so it isn't hidden.
@@ -434,9 +446,21 @@ function cancelEdit() {
 async function saveEdit() {
   if (!plugin.value) return
   editError.value = ''
+  let userConfig
+  try {
+    userConfig = fromRows(editUserConfig.value)
+  } catch (e: unknown) {
+    editError.value = errMsg(e)
+    return
+  }
   saving.value = true
   try {
-    await pluginStore.updatePlugin(plugin.value.name, { ...editForm.value })
+    const { keywords, ...fields } = editForm.value
+    await pluginStore.updatePlugin(plugin.value.name, {
+      ...fields,
+      keywords: keywords.split(',').map((k) => k.trim()).filter((k) => k !== ''),
+      userConfig,
+    })
     editing.value = false
   } catch (e: unknown) {
     editError.value = errMsg(e)
@@ -1010,11 +1034,18 @@ watch(() => route.query.tab, (tab) => {
         </header>
 
         <dl v-if="!editing" class="pd-meta">
+          <template v-if="plugin.displayName">
+            <dt>display name</dt>
+            <dd>{{ plugin.displayName }}</dd>
+          </template>
           <dt>owner</dt>
           <dd>{{ plugin.ownerName }}</dd>
           <template v-if="plugin.authorName">
             <dt>author</dt>
-            <dd>{{ plugin.authorName }}</dd>
+            <dd>
+              <a v-if="plugin.authorUrl" :href="plugin.authorUrl" target="_blank" rel="noopener noreferrer">{{ plugin.authorName }} ↗</a>
+              <template v-else>{{ plugin.authorName }}</template>
+            </dd>
           </template>
           <template v-if="plugin.authorEmail">
             <dt>email</dt>
@@ -1027,6 +1058,24 @@ watch(() => route.query.tab, (tab) => {
           <template v-if="plugin.license">
             <dt>license</dt>
             <dd>{{ plugin.license }}</dd>
+          </template>
+          <template v-if="plugin.keywords?.length">
+            <dt>keywords</dt>
+            <dd>{{ plugin.keywords.join(', ') }}</dd>
+          </template>
+          <template v-if="userConfigEntries.length">
+            <dt>settings</dt>
+            <dd>
+              <ul class="pd-settings" aria-label="settings">
+                <li v-for="[key, o] in userConfigEntries" :key="key">
+                  <code>{{ key }}</code>
+                  <span class="pd-meta__dim"> · {{ o.type }}{{ o.multiple ? ' list' : '' }}{{ o.sensitive ? ' · secret' : '' }}{{ o.required ? ' · required' : '' }}</span>
+                  — {{ o.title }}
+                  <span v-if="o.default !== undefined" class="pd-meta__dim"> (default {{ Array.isArray(o.default) ? o.default.join(', ') : o.default }})</span>
+                  <div class="pd-meta__dim pd-settings__env">{{ o.description }} · <code>${{ envName(key) }}</code></div>
+                </li>
+              </ul>
+            </dd>
           </template>
           <dt>updated</dt>
           <dd class="pd-meta__dim">{{ fmt(plugin.updatedAt) }}</dd>
@@ -1042,6 +1091,11 @@ watch(() => route.query.tab, (tab) => {
           <div class="pd-field">
             <label class="pd-field__label">description</label>
             <input v-model="editForm.description" class="pd-field__input" required />
+          </div>
+
+          <div class="pd-field">
+            <label class="pd-field__label" for="pd-display-name">display name</label>
+            <input id="pd-display-name" v-model="editForm.displayName" class="pd-field__input" :placeholder="plugin.name" maxlength="100" />
           </div>
 
           <div class="pd-field">
@@ -1061,8 +1115,24 @@ watch(() => route.query.tab, (tab) => {
           </div>
 
           <div class="pd-field">
+            <label class="pd-field__label" for="pd-author-url">author url</label>
+            <input id="pd-author-url" v-model="editForm.authorUrl" type="url" class="pd-field__input" placeholder="https://github.com/you" />
+          </div>
+
+          <div class="pd-field">
             <label class="pd-field__label">homepage</label>
             <input v-model="editForm.homepage" type="url" class="pd-field__input" placeholder="https://example.com" />
+          </div>
+
+          <div class="pd-field">
+            <label class="pd-field__label" for="pd-keywords">keywords</label>
+            <input id="pd-keywords" v-model="editForm.keywords" class="pd-field__input" placeholder="yagni, refactoring" />
+            <p class="pd-field__hint">comma-separated, up to 20.</p>
+          </div>
+
+          <div class="pd-field">
+            <span class="pd-field__label">settings (userConfig)</span>
+            <UserConfigEditor v-model="editUserConfig" />
           </div>
           <p class="pd-form__note">
             version is managed automatically — it bumps as skills change.
@@ -1642,6 +1712,9 @@ watch(() => route.query.tab, (tab) => {
 }
 .pd-meta dd a:hover { color: var(--accent); }
 .pd-meta__dim { color: var(--muted); }
+.pd-settings { margin: 0; padding: 0; list-style: none; }
+.pd-settings li + li { margin-top: 6px; }
+.pd-settings__env { font-size: 11.5px; }
 
 /* ─── Edit form ────────────────────────────────────────────────── */
 .pd-block__editing {

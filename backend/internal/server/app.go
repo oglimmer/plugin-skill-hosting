@@ -126,25 +126,31 @@ type User struct {
 }
 
 type Plugin struct {
-	ID            string        `json:"id"`
-	OwnerID       string        `json:"ownerId"`
-	OwnerName     string        `json:"ownerName,omitempty"`
-	Name          string        `json:"name"`
-	Description   string        `json:"description"`
-	Version       string        `json:"version"`
-	AuthorName    string        `json:"authorName"`
-	AuthorEmail   string        `json:"authorEmail"`
-	Homepage      string        `json:"homepage"`
-	License       string        `json:"license"`
-	CreatedAt     time.Time     `json:"createdAt"`
-	UpdatedAt     time.Time     `json:"updatedAt"`
-	DeletedAt     *time.Time    `json:"deletedAt,omitempty"`
-	DeletedBy     *string       `json:"deletedBy,omitempty"`
-	DeletedByName *string       `json:"deletedByName,omitempty"`
-	Skills        []Skill       `json:"skills,omitempty"`
-	Agents        []Agent       `json:"agents,omitempty"`
-	MCPServers    []MCPServer   `json:"mcpServers,omitempty"`
-	Hooks         *HooksSummary `json:"hooks,omitempty"`
+	ID          string   `json:"id"`
+	OwnerID     string   `json:"ownerId"`
+	OwnerName   string   `json:"ownerName,omitempty"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Version     string   `json:"version"`
+	DisplayName string   `json:"displayName"`
+	AuthorName  string   `json:"authorName"`
+	AuthorEmail string   `json:"authorEmail"`
+	AuthorURL   string   `json:"authorUrl"`
+	Homepage    string   `json:"homepage"`
+	License     string   `json:"license"`
+	Keywords    []string `json:"keywords"`
+	// UserConfig is the manifest's userConfig object (normalized JSON, "{}"
+	// when the plugin has no options). See plugin_manifest.go.
+	UserConfig    json.RawMessage `json:"userConfig"`
+	CreatedAt     time.Time       `json:"createdAt"`
+	UpdatedAt     time.Time       `json:"updatedAt"`
+	DeletedAt     *time.Time      `json:"deletedAt,omitempty"`
+	DeletedBy     *string         `json:"deletedBy,omitempty"`
+	DeletedByName *string         `json:"deletedByName,omitempty"`
+	Skills        []Skill         `json:"skills,omitempty"`
+	Agents        []Agent         `json:"agents,omitempty"`
+	MCPServers    []MCPServer     `json:"mcpServers,omitempty"`
+	Hooks         *HooksSummary   `json:"hooks,omitempty"`
 }
 
 type Skill struct {
