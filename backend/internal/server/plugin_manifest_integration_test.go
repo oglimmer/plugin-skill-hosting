@@ -107,6 +107,24 @@ func TestPluginManifestFields_Integration(t *testing.T) {
 		}
 		return resultText(t, res), res.IsError
 	}
+	// get_plugin over the real MCP stack keeps the option order.
+	{
+		cs := connectMCP(t, app, context.WithValue(context.Background(), ctxUserKey, owner))
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_plugin", Arguments: map[string]any{"plugin": plugin}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := resultText(t, res)
+		if i, j := strings.Index(text, "webhookUrl"), strings.Index(text, "sendNames"); i < 0 || j < i {
+			t.Errorf("get_plugin lost the userConfig order: %s", text)
+		}
+		if res.StructuredContent != nil {
+			b, _ := json.Marshal(res.StructuredContent)
+			if i, j := strings.Index(string(b), "webhookUrl"), strings.Index(string(b), "sendNames"); i < 0 || j < i {
+				t.Errorf("structured get_plugin lost the userConfig order: %s", b)
+			}
+		}
+	}
 	if text, isErr := call(other, map[string]any{"plugin": plugin, "license": "GPL-3.0"}); !isErr {
 		t.Errorf("a non-owner changed the plugin over MCP: %s", text)
 	}

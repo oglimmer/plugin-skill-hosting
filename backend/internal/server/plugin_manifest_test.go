@@ -235,12 +235,11 @@ func TestPublishedTypesPath(t *testing.T) {
 }
 
 func TestUserConfigAnyKeepsOrder(t *testing.T) {
-	raw := json.RawMessage(`{"zeta":{"type":"string","title":"Z","description":"d"},"alpha":{"type":"string","title":"A","description":"d"}}`)
-	b, _ := json.Marshal(map[string]any{"userConfig": userConfigAny(raw)})
-	if !strings.Contains(string(b), `{"zeta":`) {
-		t.Errorf("order lost: %s", b)
+	raw := `{"zeta":{"type":"string","title":"Z","description":"d"},"alpha":{"type":"string","title":"A","description":"d"}}`
+	if got := userConfigAny(json.RawMessage(raw)); got != raw {
+		t.Errorf("got %s", got)
 	}
-	if userConfigAny(json.RawMessage("{}")) != nil {
-		t.Error("empty userConfig should be nil")
+	if userConfigAny(json.RawMessage("{}")) != "" {
+		t.Error("empty userConfig should be empty")
 	}
 }

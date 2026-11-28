@@ -77,7 +77,7 @@ type mcpPluginDetail struct {
 	Homepage    string            `json:"homepage"`
 	Keywords    []string          `json:"keywords"`
 	Types       string            `json:"types,omitempty" jsonschema:"the mod's type declarations file (plugin.json types)"`
-	UserConfig  any               `json:"userConfig,omitempty" jsonschema:"the plugin's userConfig options (settings Claude Code asks for when the plugin is enabled), keyed by option name"`
+	UserConfig  string            `json:"userConfig,omitempty" jsonschema:"the plugin's userConfig (the settings Claude Code asks for when the plugin is enabled) as JSON text, options in the order Claude Code asks; the same format update_plugin takes"`
 	Skills      []mcpSkillSummary `json:"skills"`
 	Agents      []mcpAgentSummary `json:"agents"`
 	MCPServers  []mcpServerDetail `json:"mcpServers"`

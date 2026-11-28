@@ -79,12 +79,13 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 	}))
 }
 
-// userConfigAny returns the stored userConfig for an MCP result, as the raw
-// stored text so the options keep their order (decoding into a Go map would
-// sort them); nil when the plugin has no options.
-func userConfigAny(raw json.RawMessage) any {
+// userConfigAny returns the stored userConfig for an MCP result as JSON
+// text, "" when the plugin has no options. Text, not an object: the MCP SDK
+// round-trips structured output through a Go map, which sorts the keys and
+// would lose the order Claude Code asks in.
+func userConfigAny(raw json.RawMessage) string {
 	if userConfigRaw(string(raw)) == nil || !json.Valid(raw) {
-		return nil
+		return ""
 	}
-	return raw
+	return string(raw)
 }
