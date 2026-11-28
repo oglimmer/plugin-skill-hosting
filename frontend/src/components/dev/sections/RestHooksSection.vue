@@ -24,6 +24,8 @@ import Endpoint from '../Endpoint.vue'
         <li><strong>hooks.json</strong> — a JSON object with <code>hooks</code> (event name → array of <code>{"matcher", "hooks": [...]}</code>) and an optional <code>description</code>. Each hook needs a <code>type</code>: <code>command</code> (with <code>command</code>), <code>prompt</code> or <code>agent</code> (with <code>prompt</code>), or <code>http</code> (with an https <code>url</code>).</li>
         <li><strong>Paths</strong> — relative to <code>hooks/</code>, segments of <code>A-Z a-z 0-9 _ . -</code>, at most 6 deep.</li>
         <li><strong>Version</strong> — bumped only on approve and withdraw: <strong>major</strong> when hooks are first published or withdrawn, <strong>minor</strong> for any other approved change.</li>
+        <li><strong>Security scan</strong> — the audit model reads all hook files in full. The GET returns the verdict for the current <code>digest</code> in <code>audit</code> (absent when not scanned), plus <code>auditRequired</code>, <code>auditRunning</code> and <code>auditThreshold</code>. With <code>auditRequired</code>, approve needs a clean verdict, else <code>override: true</code>. A flagged verdict always needs the override. The scheduled sweep withdraws a flagged published bundle, unless an admin approved that state with an override.</li>
+        <li><strong>History</strong> — each approve and withdraw is a version. A restore copies a version into the saved files; it is pending like any write.</li>
       </ul>
     </aside>
 
@@ -99,7 +101,8 @@ import Endpoint from '../Endpoint.vue'
       summary="Publish the reviewed state of all hook files. Admin-only; there is no MCP tool for this."
     >
       <template #request>
-<pre>{ "digest": "9f2c…" }   // from the GET you reviewed</pre>
+<pre>{ "digest": "9f2c…",    // from the GET you reviewed
+  "override": false }   // true: approve although the scan is missing, failed or flagged it</pre>
       </template>
       <template #response>
         <p><code>200 OK</code> with the hooks object (<code>status: "approved"</code>).</p>
@@ -108,7 +111,7 @@ import Endpoint from '../Endpoint.vue'
         <ul class="dev-list">
           <li><code>400</code> — no digest</li>
           <li><code>403</code> — caller is not an admin</li>
-          <li><code>409</code> — the files changed since that GET, or nothing is pending</li>
+          <li><code>409</code> — the files changed since that GET, nothing is pending, or the scan blocks it and <code>override</code> is not set</li>
         </ul>
       </template>
     </Endpoint>
@@ -128,6 +131,50 @@ import Endpoint from '../Endpoint.vue'
         <ul class="dev-list">
           <li><code>403</code> — caller is not an admin</li>
           <li><code>409</code> — no hooks are published</li>
+        </ul>
+      </template>
+    </Endpoint>
+
+    <Endpoint
+      method="POST"
+      path="/api/plugins/{name}/hooks/audit"
+      summary="Run the security scan of the saved hook files now. Admin-only; needs ANTHROPIC_API_KEY."
+    >
+      <template #response>
+        <p><code>202 Accepted</code>. Poll the GET: <code>auditRunning</code> is true until the verdict is in.</p>
+      </template>
+      <template #errors>
+        <ul class="dev-list">
+          <li><code>400</code> — Claude API not configured</li>
+          <li><code>403</code> — caller is not an admin</li>
+        </ul>
+      </template>
+    </Endpoint>
+
+    <Endpoint
+      method="GET"
+      path="/api/plugins/{name}/hooks/versions"
+      summary="The hook history, newest first: one entry per approve, withdraw or withdraw by the scan."
+    >
+      <template #response>
+<pre>[{ "seq": 2, "action": "approve", "pluginVersion": "1.1.0", "auditOverride": false,
+   "createdAt": "…", "createdByName": "admin", "fileCount": 3, "sizeBytes": 2048 }]</pre>
+        <p><code>GET …/hooks/versions/{seq}</code> returns one entry with its <code>files</code> (<code>path</code>, <code>content</code>).</p>
+      </template>
+    </Endpoint>
+
+    <Endpoint
+      method="POST"
+      path="/api/plugins/{name}/hooks/versions/{seq}/restore"
+      summary="Copy an approved version into the saved files. Files the version does not have are deleted. Nothing is published."
+    >
+      <template #response>
+        <p><code>200 OK</code> with the hooks object, now pending.</p>
+      </template>
+      <template #errors>
+        <ul class="dev-list">
+          <li><code>404</code> — no such version</li>
+          <li><code>409</code> — the version is a withdraw (it has no files)</li>
         </ul>
       </template>
     </Endpoint>

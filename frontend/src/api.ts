@@ -5,6 +5,7 @@ import type {
   McpServerInput,
   McpServerType,
   PluginHooks,
+  HookVersion,
   AuthConfig,
   BackendBuildInfo,
   Plugin,
@@ -296,11 +297,23 @@ export const api = {
     request<PluginHooks>(`/api/plugins/${pluginName}/hooks/files/${encodePath(path)}`, {
       method: 'DELETE',
     }),
-  approveHooks: (pluginName: string, digest: string) =>
+  // override: approve although the security scan of this digest is
+  // missing, failed or flagged it (recorded in the history).
+  approveHooks: (pluginName: string, digest: string, override = false) =>
     request<PluginHooks>(`/api/plugins/${pluginName}/hooks/approve`, {
       method: 'POST',
-      body: JSON.stringify({ digest }),
+      body: JSON.stringify({ digest, override }),
     }),
+  // Admin: scan the saved hook files now.
+  runHooksAudit: (pluginName: string) =>
+    request<{ status: string }>(`/api/plugins/${pluginName}/hooks/audit`, { method: 'POST' }),
+  listHookVersions: (pluginName: string) =>
+    request<HookVersion[]>(`/api/plugins/${pluginName}/hooks/versions`),
+  getHookVersion: (pluginName: string, seq: number) =>
+    request<HookVersion>(`/api/plugins/${pluginName}/hooks/versions/${seq}`),
+  // Copies an approved version into the saved files. Pending: needs approval.
+  restoreHookVersion: (pluginName: string, seq: number) =>
+    request<PluginHooks>(`/api/plugins/${pluginName}/hooks/versions/${seq}/restore`, { method: 'POST' }),
   // Admin-only emergency switch: takes every hook file out of git.
   withdrawHooks: (pluginName: string) =>
     request<PluginHooks>(`/api/plugins/${pluginName}/hooks/withdraw`, {

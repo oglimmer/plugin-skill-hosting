@@ -62,6 +62,15 @@ type App struct {
 	// shutdown (and tests) can wait for an in-flight check and its git
 	// rebuild instead of cutting it off halfway.
 	onChangeAudits sync.WaitGroup
+
+	// Hook scans (see hook_audit.go). hookAuditTimers holds the one waiting
+	// scan per plugin id, so a burst of writes gets one scan. hookAuditRunning
+	// marks plugin ids whose scan is waiting or in flight, for the UI.
+	// hookAuditDelay overrides the wait (tests); zero means the default.
+	hookAuditMu      sync.Mutex
+	hookAuditTimers  map[string]*time.Timer
+	hookAuditRunning sync.Map
+	hookAuditDelay   time.Duration
 }
 
 // WaitOnChangeAudits blocks until every on-change audit that has started has

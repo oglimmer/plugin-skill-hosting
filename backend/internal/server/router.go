@@ -202,6 +202,13 @@ func NewRouter(app *App) http.Handler {
 					Post("/plugins/{name}/hooks/approve", app.handleApproveHooks)
 				r.With(app.requireAdminMiddleware).
 					Post("/plugins/{name}/hooks/withdraw", app.handleWithdrawHooks)
+				r.With(app.requireAdminMiddleware).
+					Post("/plugins/{name}/hooks/audit", app.handleRunHookAudit)
+				// History: list/read are open like the files; a restore is a
+				// pending write that needs a new approval.
+				r.Get("/plugins/{name}/hooks/versions", app.handleListHookVersions)
+				r.Get("/plugins/{name}/hooks/versions/{seq}", app.handleGetHookVersion)
+				r.Post("/plugins/{name}/hooks/versions/{seq}/restore", app.handleRestoreHookVersion)
 				// Lock / unlock are admin-only, same as for skills.
 				r.With(app.requireAdminMiddleware).
 					Post("/plugins/{name}/agents/{agent}/lock", app.handleLockAgent)

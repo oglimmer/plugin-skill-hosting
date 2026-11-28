@@ -91,6 +91,15 @@ type PluginHooks struct {
 	Files  []HookFile `json:"files"`
 	// Published reports whether git holds any hook file now.
 	Published bool `json:"published"`
+
+	// Security scan (hook_audit.go), set by the REST/MCP read paths. Audit is
+	// the newest verdict for exactly Digest; nil when that state was never
+	// scanned. AuditRequired: approve needs a clean verdict for Digest unless
+	// the admin overrides. AuditRunning: a scan is waiting or in flight.
+	Audit          *AuditResult `json:"audit,omitempty"`
+	AuditRequired  bool         `json:"auditRequired"`
+	AuditRunning   bool         `json:"auditRunning"`
+	AuditThreshold int          `json:"auditThreshold"`
 }
 
 // HooksSummary is how the plugin detail lists the hooks: enough for a tab
@@ -106,6 +115,12 @@ var (
 	errHooksNothingPending = errors.New("the hooks have no change waiting for approval")
 	errHooksNotPublished   = errors.New("no hooks are published")
 )
+
+// hooksAuditBlock refuses an approve that needs an override: the scan of the
+// reviewed state is missing, failed or flagged it.
+type hooksAuditBlock struct{ msg string }
+
+func (e *hooksAuditBlock) Error() string { return e.msg }
 
 // hookStatus derives the status of one file from its two copies.
 func hookStatus(live, approved *string) string {
@@ -548,8 +563,10 @@ func (a *App) deleteHookFile(ctx context.Context, plugin *Plugin, p string) (boo
 }
 
 // approveHooks publishes the live state of all hook files, but only when it
-// still has the digest the admin reviewed.
-func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, user *User) error {
+// still has the digest the admin reviewed. The security scan of that digest
+// must be clean when the audit gate is on; a flagged verdict always needs
+// override. override is recorded in the version history.
+func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, user *User, override bool) error {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -568,6 +585,23 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 	if !hasPendingHook(files) {
 		return errHooksNothingPending
 	}
+	verdict, err := latestHookAudit(ctx, tx, plugin.ID, digest)
+	if err != nil {
+		return err
+	}
+	block := ""
+	switch {
+	case a.hookVerdictFlagged(verdict):
+		block = fmt.Sprintf("the security scan flagged these hooks (risk %d): approve anyway only if you checked the findings", verdict.RiskScore)
+	case a.auditGateEnabled() && verdict == nil:
+		block = "the security scan of these hooks has not finished: wait for it, or approve anyway"
+	case a.auditGateEnabled() && verdict.Error != "":
+		block = "the security scan of these hooks failed (" + verdict.Error + "): run it again, or approve anyway"
+	}
+	if block != "" && !override {
+		return &hooksAuditBlock{block}
+	}
+	usedOverride := block != ""
 	wasPublished, willPublish := false, false
 	for _, f := range files {
 		wasPublished = wasPublished || f.approved != nil
@@ -592,6 +626,11 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 			return err
 		}
 	}
+	published := liveHookFiles(files)
+	if err := insertHookVersion(ctx, tx, plugin.ID, hookVersionApprove, bundleDigest(published), bumped.Version,
+		usedOverride, block, user, published); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -601,7 +640,7 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 
 // withdrawHooks removes every hook file from git at once, for an emergency.
 // The live files stay, so they show as pending and can be approved again.
-func (a *App) withdrawHooks(ctx context.Context, plugin *Plugin) error {
+func (a *App) withdrawHooks(ctx context.Context, plugin *Plugin, user *User) error {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -617,17 +656,14 @@ func (a *App) withdrawHooks(ctx context.Context, plugin *Plugin) error {
 	if !buildPluginHooks(files).Published {
 		return errHooksNotPublished
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM hook_files WHERE plugin_id = $1 AND content IS NULL`, plugin.ID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE hook_files SET approved_content = NULL, approved_at = NULL, approved_by = NULL
-		WHERE plugin_id = $1
-	`, plugin.ID); err != nil {
+	if err := clearHookApprovals(ctx, tx, plugin.ID); err != nil {
 		return err
 	}
 	bumped := *plugin
 	if err := a.bumpAndPersistPluginVersion(ctx, tx, &bumped, semver.BumpMajor); err != nil {
+		return err
+	}
+	if err := insertHookVersion(ctx, tx, plugin.ID, hookVersionWithdraw, "", bumped.Version, false, "", user, nil); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -645,7 +681,7 @@ const hooksPendingNote = "pending admin approval, not published yet"
 func (a *App) alertHooksPending(p *Plugin, by *User, filePath string) {
 	subject := fmt.Sprintf("[%s] hooks of %s wait for approval", a.Cfg.MarketplaceName, p.Name)
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s changed the hook file %q in plugin %q on %s.\n\n", by.Username, "hooks/"+filePath, p.Name, a.Cfg.MarketplaceName)
+	fmt.Fprintf(&sb, "%s changed the hooks of plugin %q on %s: hooks/%s\n\n", by.Username, p.Name, a.Cfg.MarketplaceName, filePath)
 	sb.WriteString("The change is NOT published until an admin reviews and approves the hooks on the plugin page.\n")
 	sb.WriteString("Hooks run commands on the machine of every user who installs the plugin. Read every changed file before you approve.\n")
 	if base := strings.TrimRight(a.Cfg.PublicBaseURL, "/"); base != "" {
@@ -681,6 +717,35 @@ type hookFileUpsertReq struct {
 
 type hooksApproveReq struct {
 	Digest string `json:"digest"`
+	// Override approves although the scan of the digest is missing, failed
+	// or flagged it. Recorded in the version history.
+	Override bool `json:"override"`
+}
+
+// hooksResponse is the hooks bundle with the security scan state.
+func (a *App) hooksResponse(ctx context.Context, p *Plugin) (*PluginHooks, error) {
+	h, err := a.loadPluginHooks(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	if h.Status != hooksStatusNone {
+		if h.Audit, err = latestHookAudit(ctx, a.DB, p.ID, h.Digest); err != nil {
+			return nil, err
+		}
+	}
+	h.AuditRequired = a.auditGateEnabled()
+	h.AuditRunning = a.hookAuditBusy(p.ID)
+	h.AuditThreshold = a.Cfg.AuditThreshold
+	return h, nil
+}
+
+// afterHookWrite runs the common tail of a write to the live files: alert
+// the admins once per review, and schedule the security scan.
+func (a *App) afterHookWrite(p *Plugin, user *User, what string, becamePending bool) {
+	if becamePending {
+		a.alertHooksPending(p, user, what)
+	}
+	a.hookAuditOnChange(p.ID)
 }
 
 func (a *App) handleGetHooks(w http.ResponseWriter, r *http.Request) {
@@ -688,7 +753,7 @@ func (a *App) handleGetHooks(w http.ResponseWriter, r *http.Request) {
 	if p == nil {
 		return
 	}
-	h, err := a.loadPluginHooks(r.Context(), p.ID)
+	h, err := a.hooksResponse(r.Context(), p)
 	if err != nil {
 		serverErr(w, r, err, "db error")
 		return
@@ -727,9 +792,7 @@ func (a *App) handleUpsertHookFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	metrics.HookMutationsTotal.WithLabelValues("upsert", "success").Inc()
-	if becamePending {
-		a.alertHooksPending(p, user, pth)
-	}
+	a.afterHookWrite(p, user, pth, becamePending)
 	a.handleGetHooks(w, r)
 }
 
@@ -754,9 +817,7 @@ func (a *App) handleDeleteHookFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	metrics.HookMutationsTotal.WithLabelValues("delete", "success").Inc()
-	if becamePending {
-		a.alertHooksPending(p, user, pth)
-	}
+	a.afterHookWrite(p, user, pth, becamePending)
 	a.handleGetHooks(w, r)
 }
 
@@ -777,8 +838,9 @@ func (a *App) handleApproveHooks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, `body must name the reviewed state: {"digest": "..."}`)
 		return
 	}
-	err := a.approveHooks(r.Context(), p, req.Digest, user)
-	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) {
+	err := a.approveHooks(r.Context(), p, req.Digest, user, req.Override)
+	var block *hooksAuditBlock
+	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) || errors.As(err, &block) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -802,7 +864,7 @@ func (a *App) handleWithdrawHooks(w http.ResponseWriter, r *http.Request) {
 	if p == nil {
 		return
 	}
-	err := a.withdrawHooks(r.Context(), p)
+	err := a.withdrawHooks(r.Context(), p, user)
 	if errors.Is(err, errHooksNotPublished) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return

@@ -45,6 +45,11 @@ type AuditResult struct {
 	Summary    string                         `json:"summary"`
 	Findings   []skillvalidation.AuditFinding `json:"findings"`
 	Error      string                         `json:"error,omitempty"`
+	// Hooks results (Kind "hooks"): the plugin, the digest of the files read,
+	// and which state was read (pending or published).
+	PluginID string `json:"pluginId,omitempty"`
+	Digest   string `json:"digest,omitempty"`
+	Scope    string `json:"scope,omitempty"`
 }
 
 // Audit kinds. The zero value of auditTarget.Kind means a skill.
@@ -56,8 +61,11 @@ const (
 // displayName is the "<plugin> / <item>" label used in alerts. Agents are
 // marked so a reader can tell them from a skill with the same name.
 func (r AuditResult) displayName() string {
-	if r.Kind == auditKindAgent {
+	switch r.Kind {
+	case auditKindAgent:
 		return r.PluginName + " / agent " + r.AgentName
+	case auditKindHooks:
+		return r.PluginName + " / hooks (" + r.Scope + ")"
 	}
 	return r.PluginName + " / " + r.SkillName
 }
@@ -319,6 +327,9 @@ func (a *App) auditAllSkills(ctx context.Context, trigger string) {
 			a.republishPluginOf(t, trigger)
 		}
 	}
+	// Published hooks: a flagged bundle is withdrawn from git (hook_audit.go).
+	hookFlagged := a.auditPublishedHooks(ctx, trigger)
+	flagged = append(flagged, hookFlagged...)
 
 	metrics.SkillAuditRunsTotal.WithLabelValues(trigger).Inc()
 	// Publish the sweep's flagged-skill state for monitoring — the /metrics-side
@@ -726,7 +737,7 @@ func emailDisabledReason(configured bool, recipients int) string {
 // buildAuditAlertBody renders the plain-text alert email.
 func buildAuditAlertBody(marketplace, baseURL string, threshold int, flagged []AuditResult) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "The security audit on %s flagged %d skill(s) or agent(s) with a risk score at or above %d.\n\n",
+	fmt.Fprintf(&sb, "The security audit on %s flagged %d skill(s), agent(s) or hook bundle(s) with a risk score at or above %d.\n\n",
 		marketplace, len(flagged), threshold)
 	for _, r := range flagged {
 		fmt.Fprintf(&sb, "• %s — risk %d (%s)\n", r.displayName(), r.RiskScore, strings.ToUpper(r.RiskLevel))
@@ -808,6 +819,11 @@ func (a *App) latestAuditResults(ctx context.Context) ([]AuditResult, error) {
 	if err := agentRows.Err(); err != nil {
 		return nil, err
 	}
+	hookResults, err := a.latestHookAuditResults(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, hookResults...)
 	// DISTINCT ON forces ordering by id; re-sort by risk for display.
 	sort.SliceStable(out, func(i, j int) bool { return out[i].RiskScore > out[j].RiskScore })
 	return out, nil

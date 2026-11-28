@@ -486,8 +486,12 @@ Token-gated (Bearer JWT or API token; HTTP Basic with token as password is also 
 - `GET /api/plugins/:name/hooks` — all hook files with their live and published text, the bundle `status` (`none` | `approved` | `pending`) and the `digest` of the live state
 - `PUT /api/plugins/:name/hooks/files/<path>` `{content}` — create or replace a hook file (text only; max 512 KB per file, 2 MB / 50 files per plugin). Never published by itself, also not for an admin
 - `DELETE /api/plugins/:name/hooks/files/<path>` — delete a hook file; a published one stays in git until the removal is approved
-- `POST /api/plugins/:name/hooks/approve` `{digest}` — publish the reviewed state of all hook files (admin only); `409` if any file changed since that state or nothing is pending
+- `POST /api/plugins/:name/hooks/approve` `{digest, override?}` — publish the reviewed state of all hook files (admin only); `409` if any file changed since that state, nothing is pending, or the security scan of that state is missing, failed or flagged it and `override` is not `true`
 - `POST /api/plugins/:name/hooks/withdraw` — take every hook file out of git at once (admin only); the files stay saved as pending
+- `POST /api/plugins/:name/hooks/audit` — run the security scan of the saved hook files now (admin only; needs `ANTHROPIC_API_KEY`); `202`
+- `GET /api/plugins/:name/hooks/versions` — the hook history: one entry per approve, withdraw, or withdraw by the scan
+- `GET /api/plugins/:name/hooks/versions/:seq` — one version, with the files it published
+- `POST /api/plugins/:name/hooks/versions/:seq/restore` — copy an approved version into the saved files; the result is pending and needs a new approval
 - `GET /api/plugins/:name/deleted-skills` — list soft-deleted skills for the restore UI
 - `POST /api/plugins/:name/skills/:skill/restore` — un-soft-delete
 - `GET /api/plugins/:name/skills/:skill/versions` — full edit history (newest first)
@@ -600,7 +604,16 @@ A hook runs a command on the machine of every user who installs the plugin, so h
 - **Text only.** An admin has to be able to read what they approve: UTF-8 text, max 512 KB per file, 2 MB and 50 files per plugin. A file that starts with `#!` is published with mode `0755`. `hooks.json` is checked for the hook config shape (event → matcher groups → hooks of type `command`, `prompt`, `agent` or `http`; `http` needs an https URL).
 - Pending hooks are listed in the "Waiting to publish" section of the admin audit page, and when SMTP and `AUDIT_ALERT_EMAILS` are configured the alert recipients get an email when a plugin's hooks turn pending (once per review, not per file).
 
-The plugin version is bumped only on approve and withdraw: the first publish and a withdraw bump the major, any other approved change the minor. Hook files have no version history. The security audit does not scan hooks; the admin review is the gate.
+The plugin version is bumped only on approve and withdraw: the first publish and a withdraw bump the major, any other approved change the minor.
+
+**Security scan.** The security audit (same model and threshold as for skills) reads all hook files of a plugin as one bundle, in full; a bundle over 400 KB fails the scan instead of being cut. A verdict belongs to the digest of the exact state it read.
+
+- With `AUDIT_ON_CHANGE=true`, each write schedules a scan of the saved files (one scan per burst of writes, about 20 s after the last one). The verdict and its findings show in the review on the "hooks" tab. Approve then needs a clean verdict for the reviewed digest. When the scan is missing, failed or flagged the state, the admin can still approve with an explicit override; it is recorded in the history.
+- Without `AUDIT_ON_CHANGE`, an admin can start a scan with "scan now". A flagged verdict always needs the override.
+- The scheduled sweep (`AUDIT_ENABLED=true`) also scans the published hooks of every plugin. A flagged bundle is withdrawn from git and the admins are alerted, unless an admin approved that exact state with an override.
+- Hook verdicts are listed on the admin audit page next to skills and agents.
+
+**History.** Every approve, withdraw and withdraw by the scan is one version (with the plugin version it made). An approve version keeps a copy of the files it published. The "hooks" tab lists the history; a version can be viewed and restored. A restore only changes the saved files: they are pending and need a new approval.
 
 ## Importing an existing plugin
 

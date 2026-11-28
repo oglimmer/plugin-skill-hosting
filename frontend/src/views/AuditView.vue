@@ -26,17 +26,20 @@ function fmt(d?: string | null) {
   return new Date(d).toLocaleString()
 }
 
-// The audit covers skills and agents. These three helpers hide the difference
-// from the template: a stable key, the display label, and the edit link.
+// The audit covers skills, agents and hook bundles. These three helpers hide
+// the difference from the template: a stable key, the label, and the link.
 function itemKey(r: AuditResult): string {
+  if (r.kind === 'hooks') return `hooks:${r.pluginId}`
   return r.kind === 'agent' ? `agent:${r.agentId}` : `skill:${r.skillId}`
 }
 function itemLabel(r: AuditResult): string {
+  if (r.kind === 'hooks') return `${r.pluginName} / hooks (${r.scope})`
   return r.kind === 'agent'
     ? `${r.pluginName} / agent ${r.agentName}`
     : `${r.pluginName} / ${r.skillName}`
 }
 function itemLink(r: AuditResult): string {
+  if (r.kind === 'hooks') return `/plugins/${r.pluginName}?tab=hooks`
   return r.kind === 'agent'
     ? `/plugins/${r.pluginName}/agents/${r.agentName}/edit`
     : `/plugins/${r.pluginName}/skills/${r.skillName}/edit`

@@ -146,9 +146,7 @@ func (a *App) addToolUpsertHookFile(s *mcp.Server) {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
 		metrics.HookMutationsTotal.WithLabelValues("upsert", "success").Inc()
-		if becamePending {
-			a.alertHooksPending(p, user, pth)
-		}
+		a.afterHookWrite(p, user, pth, becamePending)
 		return okResult(
 			fmt.Sprintf("saved hooks/%s in %q: %s", pth, p.Name, hooksPendingNote),
 			mcpStatusOut{OK: true, Version: p.Version, Message: "hook file saved: " + hooksPendingNote},
@@ -184,9 +182,7 @@ func (a *App) addToolDeleteHookFile(s *mcp.Server) {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
 		metrics.HookMutationsTotal.WithLabelValues("delete", "success").Inc()
-		if becamePending {
-			a.alertHooksPending(p, user, pth)
-		}
+		a.afterHookWrite(p, user, pth, becamePending)
 		return okResult(
 			fmt.Sprintf("deleted hooks/%s in %q", pth, p.Name),
 			mcpStatusOut{OK: true, Version: p.Version, Message: "hook file deleted"},

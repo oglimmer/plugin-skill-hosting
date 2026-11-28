@@ -116,6 +116,29 @@ export interface PluginHooks {
   files: HookFile[]
   // Whether git holds any hook file now.
   published: boolean
+  // Security scan: the newest verdict for exactly `digest` (absent when that
+  // state was never scanned). auditRequired: approve needs a clean verdict
+  // unless the admin overrides. auditRunning: a scan is waiting or running.
+  audit?: AuditResult
+  auditRequired: boolean
+  auditRunning: boolean
+  auditThreshold: number
+}
+
+// HookVersion is one change of what git holds: an approval (with the
+// published files), a withdraw, or a withdraw by the security scan.
+export interface HookVersion {
+  seq: number
+  action: 'approve' | 'withdraw' | 'auto-withdraw'
+  digest?: string
+  pluginVersion: string
+  auditOverride: boolean
+  note?: string
+  createdAt: string
+  createdByName?: string
+  fileCount: number
+  sizeBytes: number
+  files?: { path: string; content: string }[]
 }
 
 // McpServerInput is the create/update payload. `name` is only read on create
@@ -294,7 +317,7 @@ export interface AuditFinding {
 // agent. `kind` says which: a skill result carries skillId/skillName, an agent
 // result carries agentId/agentName.
 export interface AuditResult {
-  kind: 'skill' | 'agent'
+  kind: 'skill' | 'agent' | 'hooks'
   skillId?: string
   pluginName: string
   skillName?: string
@@ -308,6 +331,10 @@ export interface AuditResult {
   summary: string
   findings: AuditFinding[]
   error?: string
+  // Hooks results: the digest of the files read and which state was read.
+  pluginId?: string
+  digest?: string
+  scope?: 'pending' | 'published'
 }
 
 // AuditPendingItem is one change that is saved but not published yet because

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, errMsg, errStatus } from '../api'
-import type { HookFile, HookFileStatus, PluginHooks } from '../types'
+import type { HookFile, HookFileStatus, HookVersion, PluginHooks } from '../types'
 import DiffView from './DiffView.vue'
 import ErrorAlert from './ErrorAlert.vue'
 import { useConfirm } from '../composables/useConfirm'
@@ -33,8 +33,90 @@ async function load(refresh = false) {
   } finally {
     loading.value = false
   }
+  loadVersions()
 }
 watch(() => props.pluginName, () => load(), { immediate: true })
+
+// While a scan waits or runs, poll quietly until its verdict is in.
+let pollTimer: ReturnType<typeof setTimeout> | undefined
+watch(
+  () => hooks.value?.auditRunning,
+  (running) => {
+    clearTimeout(pollTimer)
+    if (running) pollTimer = setTimeout(() => load(true), 4000)
+  },
+)
+onBeforeUnmount(() => clearTimeout(pollTimer))
+
+// ─── Security scan ─────────────────────────────────────────────────
+const audit = computed(() => hooks.value?.audit ?? null)
+const auditFlagged = computed(
+  () => !!audit.value && !audit.value.error && audit.value.riskScore >= (hooks.value?.auditThreshold ?? 70),
+)
+// Why a plain approve would be refused; '' when it would pass.
+const auditBlock = computed(() => {
+  const h = hooks.value
+  if (!h) return ''
+  if (auditFlagged.value) return `the security scan flagged these hooks (risk ${audit.value!.riskScore}).`
+  if (!h.auditRequired) return ''
+  if (!audit.value) return 'the security scan of these hooks has not finished.'
+  if (audit.value.error) return `the security scan failed: ${audit.value.error}`
+  return ''
+})
+const scanning = ref(false)
+async function runScan() {
+  scanning.value = true
+  try {
+    await api.runHooksAudit(props.pluginName)
+    await load(true)
+  } catch (e: unknown) {
+    error.value = errMsg(e)
+  } finally {
+    scanning.value = false
+  }
+}
+
+// ─── History ───────────────────────────────────────────────────────
+const versions = ref<HookVersion[]>([])
+const openVersion = ref<HookVersion | null>(null)
+async function loadVersions() {
+  try {
+    versions.value = await api.listHookVersions(props.pluginName)
+  } catch {
+    versions.value = []
+  }
+}
+async function toggleVersion(v: HookVersion) {
+  if (openVersion.value?.seq === v.seq) {
+    openVersion.value = null
+    return
+  }
+  try {
+    openVersion.value = await api.getHookVersion(props.pluginName, v.seq)
+  } catch (e: unknown) {
+    error.value = errMsg(e)
+  }
+}
+const actionLabel: Record<HookVersion['action'], string> = {
+  approve: 'approved',
+  withdraw: 'withdrawn',
+  'auto-withdraw': 'withdrawn by scan',
+}
+async function restore(v: HookVersion) {
+  const ok = await confirm({
+    title: `Restore version ${v.seq}`,
+    message: `Replace the saved hook files with version ${v.seq} (plugin ${v.pluginVersion})? Files that version does not have are deleted. Nothing is published: an admin must approve the restored files again.`,
+    confirmLabel: 'Restore',
+  })
+  if (!ok) return
+  try {
+    hooks.value = await api.restoreHookVersion(props.pluginName, v.seq)
+    openVersion.value = null
+    emit('changed')
+  } catch (e: unknown) {
+    error.value = errMsg(e)
+  }
+}
 
 const files = computed(() => hooks.value?.files ?? [])
 const pendingFiles = computed(() => files.value.filter((f) => f.status !== 'approved'))
@@ -144,14 +226,19 @@ async function approve() {
   const h = hooks.value
   if (!h) return
   const list = pendingFiles.value.map((f) => `  ${f.status}: hooks/${f.path}`).join('\n')
+  const block = auditBlock.value
   const ok = await confirm({
-    title: 'Approve and publish the hooks',
-    message: `Publish this state of the hook files?\n\n${list}\n\nHooks run commands on the computer of every user who installs this plugin. Approve only if you read every change above and trust it.`,
-    confirmLabel: 'Approve and publish',
+    title: block ? 'Approve without a clean scan' : 'Approve and publish the hooks',
+    message:
+      `Publish this state of the hook files?\n\n${list}\n\n` +
+      (block ? `Warning: ${block} The override is recorded in the history.\n\n` : '') +
+      'Hooks run commands on the computer of every user who installs this plugin. Approve only if you read every change above and trust it.',
+    confirmLabel: block ? 'Approve anyway' : 'Approve and publish',
+    danger: !!block,
   })
   if (!ok) return
   try {
-    hooks.value = await api.approveHooks(props.pluginName, h.digest)
+    hooks.value = await api.approveHooks(props.pluginName, h.digest, !!block)
     emit('changed')
   } catch (e: unknown) {
     // 409: the files changed after this page loaded them. Show the new state,
@@ -308,14 +395,82 @@ async function withdraw() {
         <p class="hk-diff__head"><code>hooks/{{ f.path }}</code> <span class="hk-badge hk-badge--pending">{{ f.status }}</span></p>
         <DiffView :old-text="f.approvedContent ?? ''" :new-text="f.content ?? ''" mode="unified" />
       </div>
+      <div class="hk-scan" aria-label="security scan">
+        <p class="hk-diff__head">
+          security scan
+          <span v-if="hooks?.auditRunning" class="hk-badge hk-badge--pending">running…</span>
+          <span v-else-if="!audit" class="hk-badge">not scanned</span>
+          <span v-else-if="audit.error" class="hk-badge hk-badge--bad">failed</span>
+          <span v-else :class="['hk-badge', { 'hk-badge--bad': auditFlagged }]">
+            risk {{ audit.riskScore }} · {{ audit.riskLevel }}
+          </span>
+          <button
+            v-if="isAdmin && !hooks?.auditRunning"
+            type="button"
+            class="hk-btn hk-scan__run"
+            :disabled="scanning"
+            @click="runScan"
+          >{{ audit ? 'scan again' : 'scan now' }}</button>
+        </p>
+        <p v-if="audit?.error" class="hk-hint">{{ audit.error }}</p>
+        <p v-else-if="audit?.summary" class="hk-hint">{{ audit.summary }}</p>
+        <ul v-if="audit && audit.findings.length" class="hk-findings">
+          <li v-for="(f, i) in audit.findings" :key="i">
+            <span class="hk-badge hk-badge--bad">{{ f.severity }}</span> {{ f.category }}: {{ f.detail }}
+          </li>
+        </ul>
+        <p v-if="auditBlock && isAdmin" class="hk-hint hk-scan__block">{{ auditBlock }} you can still approve, as an override.</p>
+      </div>
       <div class="hk-actions">
         <button
           v-if="isAdmin"
           type="button"
-          class="hk-btn hk-btn--primary"
+          :class="['hk-btn', auditBlock ? 'hk-btn--danger' : 'hk-btn--primary']"
           @click="approve"
-        >approve and publish</button>
+        >{{ auditBlock ? 'approve anyway' : 'approve and publish' }}</button>
         <span v-else class="hk-hint">an admin must review and approve these changes.</span>
+      </div>
+    </section>
+
+    <section v-if="versions.length" class="hk-block" aria-label="hook history">
+      <header class="hk-block__title">history</header>
+      <table class="hk-table">
+        <tbody>
+          <tr v-for="v in versions" :key="v.seq">
+            <td class="hk-table__muted">#{{ v.seq }}</td>
+            <td>
+              <span :class="['hk-badge', { 'hk-badge--bad': v.action !== 'approve' || v.auditOverride }]">
+                {{ actionLabel[v.action] }}<template v-if="v.auditOverride"> · override</template>
+              </span>
+            </td>
+            <td class="hk-table__muted">v{{ v.pluginVersion }}</td>
+            <td class="hk-table__muted">
+              {{ fmt(v.createdAt) }} · {{ v.createdByName ?? (v.action === 'auto-withdraw' ? 'security scan' : '—') }}
+            </td>
+            <td class="hk-table__act">
+              <template v-if="v.action === 'approve'">
+                <button type="button" class="hk-btn" :aria-label="`view version ${v.seq}`" @click="toggleVersion(v)">
+                  {{ openVersion?.seq === v.seq ? 'hide' : `${v.fileCount} files` }}
+                </button>
+                <button
+                  v-if="isAuthed"
+                  type="button"
+                  class="hk-btn"
+                  :aria-label="`restore version ${v.seq}`"
+                  @click="restore(v)"
+                >restore</button>
+              </template>
+              <span v-else-if="v.note" class="hk-hint">{{ v.note }}</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div v-if="openVersion" aria-label="hook version files">
+        <p v-if="openVersion.note" class="hk-hint">{{ openVersion.note }}</p>
+        <div v-for="f in openVersion.files" :key="f.path" class="hk-diff">
+          <p class="hk-diff__head"><code>hooks/{{ f.path }}</code></p>
+          <pre class="hk-pre">{{ f.content }}</pre>
+        </div>
       </div>
     </section>
   </div>
@@ -379,6 +534,11 @@ async function withdraw() {
   white-space: nowrap;
 }
 .hk-badge--pending { color: var(--accent-2); }
+.hk-badge--bad { color: var(--rust); border-color: rgb(var(--rust-rgb) / 0.5); }
+.hk-scan { margin: 18px 0 0; }
+.hk-scan__run { margin-left: 8px; padding: 2px 8px; }
+.hk-scan__block { color: var(--rust); }
+.hk-findings { margin: 6px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.55; }
 .hk-exec {
   margin-left: 6px;
   font-family: var(--mono);

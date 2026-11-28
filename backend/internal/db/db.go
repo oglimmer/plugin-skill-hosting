@@ -78,6 +78,9 @@ var migration0021 string
 //go:embed migrations/0022_hook_files.sql
 var migration0022 string
 
+//go:embed migrations/0023_hook_audit_and_versions.sql
+var migration0023 string
+
 // Open opens the application's *sql.DB through pgx's database/sql adapter and
 // configures it for use behind a transaction-pool PgBouncer (the deployment in
 // front of OVH Managed PG, and the common HA layout in general).
@@ -190,6 +193,9 @@ func Migrate(db *sql.DB) error {
 	}
 	if _, err := db.Exec(migration0022); err != nil {
 		return fmt.Errorf("0022_hook_files: %w", err)
+	}
+	if _, err := db.Exec(migration0023); err != nil {
+		return fmt.Errorf("0023_hook_audit_and_versions: %w", err)
 	}
 	return nil
 }
