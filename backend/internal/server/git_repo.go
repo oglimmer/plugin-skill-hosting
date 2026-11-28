@@ -390,20 +390,7 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 	if err != nil {
 		return err
 	}
-	manifest := pluginManifest{
-		Types:       publishedTypesPath(p.TypesPath, hookFiles),
-		Schema:      PluginManifestSchemaURL,
-		Name:        p.Name,
-		DisplayName: p.DisplayName,
-		Description: p.Description,
-		Version:     p.Version,
-		Author:      manifestAuthorOf(p),
-		Homepage:    p.Homepage,
-		License:     p.License,
-		Keywords:    p.Keywords,
-		Repository:  a.pluginRepoURL(p.Name),
-		UserConfig:  userConfigRaw(string(p.UserConfig)),
-	}
+	manifest := a.manifestOf(p, hookFiles)
 	mb, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
@@ -629,4 +616,23 @@ func (a *App) gitHandler() http.Handler {
 		panic(fmt.Sprintf("gitkit setup: %v", err))
 	}
 	return http.StripPrefix("/git", service)
+}
+
+// manifestOf builds the plugin.json a plugin publishes. hookFiles are its hook
+// files: "types" is named only once that file is published.
+func (a *App) manifestOf(p *Plugin, hookFiles []HookFile) pluginManifest {
+	return pluginManifest{
+		Schema:      PluginManifestSchemaURL,
+		Name:        p.Name,
+		DisplayName: p.DisplayName,
+		Description: p.Description,
+		Version:     p.Version,
+		Author:      manifestAuthorOf(p),
+		Homepage:    p.Homepage,
+		License:     p.License,
+		Keywords:    p.Keywords,
+		Repository:  a.pluginRepoURL(p.Name),
+		UserConfig:  userConfigRaw(string(p.UserConfig)),
+		Types:       publishedTypesPath(p.TypesPath, hookFiles),
+	}
 }

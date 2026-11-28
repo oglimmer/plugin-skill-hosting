@@ -164,3 +164,22 @@ func TestUnsupportedWarnings(t *testing.T) {
 		}
 	}
 }
+
+// A part named in plugin.json and present at its default place is warned
+// about once, not twice.
+func TestUnsupportedWarningsOncePerPart(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		".claude-plugin/plugin.json": `{"name": "p", "mcpServers": "./.mcp.json", "outputStyles": "./output-styles", "lspServers": "./.lsp.json"}`,
+		".mcp.json":                  `{"mcpServers": {}}`,
+		"output-styles/s.md":         "x",
+		".lsp.json":                  `{}`,
+	})
+	m, err := readManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := unsupportedWarnings(m, dir); len(w) != 3 {
+		t.Errorf("want 3 warnings (one per part), got %d:\n%s", len(w), strings.Join(w, "\n"))
+	}
+}

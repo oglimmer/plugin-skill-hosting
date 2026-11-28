@@ -126,7 +126,7 @@ func TestValidatePluginMeta(t *testing.T) {
 		t.Errorf("not normalized: %+v", m)
 	}
 	bad := []pluginMeta{
-		{AuthorEmail: "a@x.example"},                // email without a name
+		{AuthorURL: "https://ann.example"},          // url without a name
 		{AuthorName: "A", AuthorURL: "ann.example"}, // not absolute
 		{Homepage: "javascript:alert(1)"},           // not http(s)
 		{Homepage: "https://u:p@x.example"},         // credentials
@@ -138,29 +138,64 @@ func TestValidatePluginMeta(t *testing.T) {
 			t.Errorf("case %d accepted: %+v", i, b)
 		}
 	}
+	// An email stands in for a missing author name.
+	if err := validatePluginMeta(&pluginMeta{AuthorEmail: "a@x.example"}); err != nil {
+		t.Errorf("email-only author: %v", err)
+	}
+}
+
+// Values stored before the rules existed stay editable: only what changes is
+// checked.
+func TestValidatePluginMetaChangeKeepsOldValues(t *testing.T) {
+	prev := pluginMeta{Homepage: "github.com/foo", UserConfig: "{}"}
+	m := prev
+	m.Description = "new"
+	if err := validatePluginMetaChange(&m, &prev); err != nil {
+		t.Errorf("unchanged old homepage refused: %v", err)
+	}
+	m.Homepage = "gitlab.com/foo"
+	if err := validatePluginMetaChange(&m, &prev); err == nil {
+		t.Error("a changed bad homepage was accepted")
+	}
 }
 
 func TestMetaBumpKind(t *testing.T) {
-	p := &Plugin{Description: "d", License: "MIT", Keywords: []string{}, UserConfig: json.RawMessage("{}")}
-	same := pluginMeta{Description: "d", License: "MIT", Keywords: []string{}, UserConfig: "{}"}
-	if _, changed := metaBumpKind(p, &same); changed {
+	a := &App{}
+	p := &Plugin{Name: "p", Description: "d", License: "MIT", Keywords: []string{}, UserConfig: json.RawMessage("{}")}
+	same := metaOf(p)
+	if _, changed := a.metaBumpKind(p, &same, nil); changed {
 		t.Error("no change reported as change")
 	}
 	lic := same
 	lic.License = "Apache-2.0"
-	if kind, changed := metaBumpKind(p, &lic); !changed || kind != semver.BumpPatch {
+	if kind, changed := a.metaBumpKind(p, &lic, nil); !changed || kind != semver.BumpPatch {
 		t.Errorf("license change: %v %v, want patch", kind, changed)
 	}
 	uc := same
 	uc.UserConfig, _ = normalizeUserConfig(json.RawMessage(ponytailUserConfig))
-	if kind, changed := metaBumpKind(p, &uc); !changed || kind != semver.BumpMinor {
+	if kind, changed := a.metaBumpKind(p, &uc, nil); !changed || kind != semver.BumpMinor {
 		t.Errorf("userConfig change: %v %v, want minor", kind, changed)
+	}
+	// A types file that is not published is not in plugin.json: no change.
+	ty := same
+	ty.TypesPath = "./hooks/band/types.d.ts"
+	files := []HookFile{{Path: "band/types.d.ts", Content: strp("x")}}
+	if _, changed := a.metaBumpKind(p, &ty, files); changed {
+		t.Error("an unpublished types file bumped the version")
+	}
+	files[0].approved = strp("x")
+	if kind, changed := a.metaBumpKind(p, &ty, files); !changed || kind != semver.BumpPatch {
+		t.Errorf("published types: %v %v, want patch", kind, changed)
 	}
 }
 
 func TestManifestAuthorNeedsName(t *testing.T) {
-	if manifestAuthorOf(&Plugin{AuthorEmail: "a@x.example"}) != nil {
-		t.Error("author without a name must be left out (Claude Code requires author.name)")
+	if manifestAuthorOf(&Plugin{}) != nil {
+		t.Error("no author fields, but an author")
+	}
+	// Claude Code requires author.name: the email stands in for it.
+	if b, _ := json.Marshal(manifestAuthorOf(&Plugin{AuthorEmail: "a@x.example"})); string(b) != `{"name":"a@x.example","email":"a@x.example"}` {
+		t.Errorf("email-only author = %s", b)
 	}
 	a := manifestAuthorOf(&Plugin{AuthorName: "Ann", AuthorURL: "https://ann.example"})
 	b, _ := json.Marshal(a)
@@ -196,5 +231,16 @@ func TestPublishedTypesPath(t *testing.T) {
 	}
 	if got := publishedTypesPath("", files); got != "" {
 		t.Errorf("unset types rendered: %q", got)
+	}
+}
+
+func TestUserConfigAnyKeepsOrder(t *testing.T) {
+	raw := json.RawMessage(`{"zeta":{"type":"string","title":"Z","description":"d"},"alpha":{"type":"string","title":"A","description":"d"}}`)
+	b, _ := json.Marshal(map[string]any{"userConfig": userConfigAny(raw)})
+	if !strings.Contains(string(b), `{"zeta":`) {
+		t.Errorf("order lost: %s", b)
+	}
+	if userConfigAny(json.RawMessage("{}")) != nil {
+		t.Error("empty userConfig should be nil")
 	}
 }

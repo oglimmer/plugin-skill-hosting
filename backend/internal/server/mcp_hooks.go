@@ -134,7 +134,7 @@ func (a *App) addToolUpsertHookFile(s *mcp.Server) {
 		if err != nil {
 			return nil, zero, err
 		}
-		if err := validateHookFileContent(pth, in.Content); err != nil {
+		if err := validateNewHookFileContent(pth, in.Content); err != nil {
 			return nil, zero, err
 		}
 		becamePending, err := a.upsertHookFile(ctx, p, pth, in.Content, user)

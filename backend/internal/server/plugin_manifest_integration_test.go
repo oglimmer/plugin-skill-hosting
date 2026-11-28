@@ -174,3 +174,50 @@ func TestHooksModule_Integration(t *testing.T) {
 		t.Errorf("plugin.json misses the published types file:\n%s", out)
 	}
 }
+
+// TestUpdatePluginMetaStale_Integration: a save that started from an old copy
+// of the plugin must not move the version back or drop newer values, and a
+// plugin with values from before the stricter rules stays editable.
+func TestUpdatePluginMetaStale_Integration(t *testing.T) {
+	pool := requireTestDB(t)
+	app := newIntegrationApp(t, pool)
+	owner := seedUser(t, pool, "stale-owner", false)
+	e := newHooksPlugin(t, app, owner, "stale-plugin")
+	stale, err := app.loadPluginByName(context.Background(), "stale-plugin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Meanwhile another writer bumps the version and sets a keyword.
+	if _, err := pool.Exec(`UPDATE plugins SET version = '5.0.0', keywords = '["fresh"]' WHERE id = $1`, stale.ID); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := app.updatePluginMeta(context.Background(), stale, func(cur *Plugin) pluginMeta {
+		m := metaOf(cur)
+		m.License = "MIT"
+		return m
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Version != "5.0.1" {
+		t.Errorf("version = %s, want 5.0.1 (bumped from the current row, not the stale copy)", updated.Version)
+	}
+	if len(updated.Keywords) != 1 || updated.Keywords[0] != "fresh" {
+		t.Errorf("keywords = %v: a concurrent change was lost", updated.Keywords)
+	}
+
+	// Old rows: an email-only author and a homepage without a scheme.
+	if _, err := pool.Exec(`UPDATE plugins SET author_name = '', author_email = 'a@x.example', homepage = 'github.com/foo' WHERE id = $1`, stale.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	app.handleUpdatePlugin(rec, authedReq(http.MethodPut, "/api/plugins/stale-plugin",
+		`{"description":"edited","authorEmail":"a@x.example","homepage":"github.com/foo","license":"MIT"}`, owner, "name", "stale-plugin"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("editing an old plugin: status = %d; body=%s", rec.Code, readBody(rec))
+	}
+	if out, _ := e.gitShow(".claude-plugin/plugin.json"); !strings.Contains(out, `"email": "a@x.example"`) {
+		t.Errorf("email-only author dropped from plugin.json:\n%s", out)
+	}
+}

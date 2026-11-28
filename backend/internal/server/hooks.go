@@ -398,6 +398,48 @@ func missingHookModules(files []HookFile) []string {
 	return missing
 }
 
+// validateNewHookFileContent is validateHookFileContent plus the rules that
+// apply only to new writes, not to text that was already approved or to a
+// restored version: tightening those would stop an existing plugin from
+// publishing at all.
+func validateNewHookFileContent(p, content string) error {
+	if err := validateHookFileContent(p, content); err != nil {
+		return err
+	}
+	if p == hooksConfigPath {
+		return checkShellUserConfig(content)
+	}
+	return nil
+}
+
+// checkShellUserConfig refuses ${user_config.*} in a shell-form command:
+// Claude Code rejects it (the value would be pasted into a shell line). The
+// exec form ("args") may use it; a shell command reads
+// $CLAUDE_PLUGIN_OPTION_<KEY>. content must already be valid hooks.json.
+func checkShellUserConfig(content string) error {
+	var doc struct {
+		Hooks map[string][]struct {
+			Hooks []map[string]json.RawMessage `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(content), &doc); err != nil {
+		return nil
+	}
+	for ev, groups := range doc.Hooks {
+		for i, g := range groups {
+			for j, h := range g.Hooks {
+				var typ, cmd string
+				_ = json.Unmarshal(h["type"], &typ)
+				_ = json.Unmarshal(h["command"], &cmd)
+				if _, hasArgs := h["args"]; typ == "command" && !hasArgs && strings.Contains(cmd, "${user_config.") {
+					return fmt.Errorf(`hooks.json: %s[%d].hooks[%d]: a shell "command" cannot use ${user_config.KEY}: read $CLAUDE_PLUGIN_OPTION_<KEY> instead, or use the exec form with "args"`, ev, i, j)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func validateHookEntry(h map[string]json.RawMessage) error {
 	var typ string
 	if err := json.Unmarshal(h["type"], &typ); err != nil || typ == "" {
@@ -414,15 +456,6 @@ func validateHookEntry(h map[string]json.RawMessage) error {
 		}
 	}
 	switch typ {
-	case "command":
-		// Claude Code refuses ${user_config.*} in a shell-form command (the
-		// value would be pasted into a shell line). The exec form ("args")
-		// may use it; a shell command reads $CLAUDE_PLUGIN_OPTION_<KEY>.
-		var cmd string
-		_ = json.Unmarshal(h["command"], &cmd)
-		if _, hasArgs := h["args"]; !hasArgs && strings.Contains(cmd, "${user_config.") {
-			return errors.New(`a shell "command" cannot use ${user_config.KEY}: read $CLAUDE_PLUGIN_OPTION_<KEY> instead, or use the exec form with "args"`)
-		}
 	case "http":
 		var v string
 		_ = json.Unmarshal(h["url"], &v)
@@ -894,7 +927,7 @@ func (a *App) handleUpsertHookFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, `body must be {"content": "..."}`)
 		return
 	}
-	if err := validateHookFileContent(pth, *req.Content); err != nil {
+	if err := validateNewHookFileContent(pth, *req.Content); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

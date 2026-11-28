@@ -46,36 +46,28 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 		if p.OwnerID != user.ID && !user.IsAdmin {
 			return nil, zero, errors.New("only the plugin owner or an admin can change the plugin's metadata")
 		}
-		m := pluginMeta{
-			Description: p.Description,
-			DisplayName: p.DisplayName,
-			AuthorName:  p.AuthorName,
-			AuthorEmail: p.AuthorEmail,
-			AuthorURL:   p.AuthorURL,
-			Homepage:    p.Homepage,
-			License:     p.License,
-			Keywords:    p.Keywords,
-			UserConfig:  string(p.UserConfig),
-			TypesPath:   p.TypesPath,
-		}
-		set := func(dst *string, v *string) {
-			if v != nil {
-				*dst = *v
+		merge := func(cur *Plugin) pluginMeta {
+			m := metaOf(cur)
+			set := func(dst *string, v *string) {
+				if v != nil {
+					*dst = *v
+				}
 			}
+			set(&m.Description, in.Description)
+			set(&m.DisplayName, in.DisplayName)
+			set(&m.AuthorName, in.AuthorName)
+			set(&m.AuthorEmail, in.AuthorEmail)
+			set(&m.AuthorURL, in.AuthorURL)
+			set(&m.Homepage, in.Homepage)
+			set(&m.License, in.License)
+			set(&m.UserConfig, in.UserConfig)
+			set(&m.TypesPath, in.Types)
+			if in.Keywords != nil {
+				m.Keywords = *in.Keywords
+			}
+			return m
 		}
-		set(&m.Description, in.Description)
-		set(&m.DisplayName, in.DisplayName)
-		set(&m.AuthorName, in.AuthorName)
-		set(&m.AuthorEmail, in.AuthorEmail)
-		set(&m.AuthorURL, in.AuthorURL)
-		set(&m.Homepage, in.Homepage)
-		set(&m.License, in.License)
-		set(&m.UserConfig, in.UserConfig)
-		set(&m.TypesPath, in.Types)
-		if in.Keywords != nil {
-			m.Keywords = *in.Keywords
-		}
-		updated, err := a.updatePluginMeta(ctx, p, m)
+		updated, err := a.updatePluginMeta(ctx, p, merge)
 		if err != nil {
 			return nil, zero, err
 		}
@@ -87,15 +79,12 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 	}))
 }
 
-// userConfigAny decodes the stored userConfig for an MCP result; nil when the
-// plugin has no options.
+// userConfigAny returns the stored userConfig for an MCP result, as the raw
+// stored text so the options keep their order (decoding into a Go map would
+// sort them); nil when the plugin has no options.
 func userConfigAny(raw json.RawMessage) any {
-	if userConfigRaw(string(raw)) == nil {
+	if userConfigRaw(string(raw)) == nil || !json.Valid(raw) {
 		return nil
 	}
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return nil
-	}
-	return v
+	return raw
 }

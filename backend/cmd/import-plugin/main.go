@@ -210,16 +210,18 @@ func unsupportedWarnings(m *pluginManifest, pluginDir string) []string {
 			out = append(out, fmt.Sprintf("plugin.json %q is not imported: %s", k, notImported[k]))
 		}
 	}
-	defaults := []struct{ path, what string }{
-		{"agents", "agents/ is not imported: create the agents on the plugin page or with the MCP create_agent tool"},
-		{".mcp.json", ".mcp.json is not imported: add remote MCP servers on the plugin page or with create_mcp_server"},
-		{"commands", "commands/ is not imported: turn the commands into skills"},
-		{"output-styles", "output-styles/ is not imported"},
-		{".lsp.json", ".lsp.json is not imported"},
-		{"workflows", "workflows/ is not imported"},
+	// Default locations; key is the plugin.json field that names the same
+	// part (then the warning above already covers it).
+	defaults := []struct{ path, key, what string }{
+		{"agents", "agents", "agents/ is not imported: create the agents on the plugin page or with the MCP create_agent tool"},
+		{".mcp.json", "mcpServers", ".mcp.json is not imported: add remote MCP servers on the plugin page or with create_mcp_server"},
+		{"commands", "commands", "commands/ is not imported: turn the commands into skills"},
+		{"output-styles", "outputStyles", "output-styles/ is not imported"},
+		{".lsp.json", "lspServers", ".lsp.json is not imported"},
+		{"workflows", "workflows", "workflows/ is not imported"},
 	}
 	for _, d := range defaults {
-		if _, err := os.Stat(filepath.Join(pluginDir, d.path)); err == nil && !m.keys[strings.TrimPrefix(d.path, ".")] {
+		if _, err := os.Stat(filepath.Join(pluginDir, d.path)); err == nil && !m.keys[d.key] {
 			out = append(out, d.what)
 		}
 	}

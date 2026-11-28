@@ -91,10 +91,13 @@ export function fromRows(rows: UserConfigRow[]): UserConfig {
     const o: UserConfigOption = { type: r.type, title: r.title.trim(), description: r.description.trim() }
     if (r.required) o.required = true
     const isString = r.type === 'string'
-    const choices = isString && !r.multiple && !r.sensitive ? lines(r.choices) : []
+    // Only text types can be secret; the editor hides the box for the others,
+    // so a flag left from an earlier type must not stick.
+    const sensitive = r.sensitive && (isString || r.type === 'directory' || r.type === 'file')
+    const choices = isString && !r.multiple && !sensitive ? lines(r.choices) : []
     if (choices.length) o.options = choices
     if (isString && r.multiple) o.multiple = true
-    if (r.sensitive) o.sensitive = true
+    if (sensitive) o.sensitive = true
     if (r.type === 'number') {
       if (r.min.trim() !== '') o.min = num(r.min, `${where}: min`)
       if (r.max.trim() !== '') o.max = num(r.max, `${where}: max`)
@@ -104,7 +107,7 @@ export function fromRows(rows: UserConfigRow[]): UserConfig {
     }
 
     const d = r.defaultText
-    if (d.trim() !== '' && !r.sensitive) {
+    if (d.trim() !== '' && !sensitive) {
       switch (r.type) {
         case 'boolean':
           if (d !== 'true' && d !== 'false') throw new Error(`${where}: the default must be true or false`)

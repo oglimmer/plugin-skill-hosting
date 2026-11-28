@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -317,8 +318,7 @@ func (a *App) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	meta := req.toMeta(p)
-	updated, err := a.updatePluginMeta(r.Context(), p, meta)
+	updated, err := a.updatePluginMeta(r.Context(), p, req.toMeta)
 	var bad *badRequestError
 	if errors.As(err, &bad) {
 		writeErr(w, http.StatusBadRequest, bad.msg)
@@ -428,18 +428,12 @@ func (a *App) handleRestorePlugin(w http.ResponseWriter, r *http.Request) {
 // toMeta merges the request onto the plugin's current values: the newer,
 // optional fields keep their value when left out.
 func (req updatePluginReq) toMeta(p *Plugin) pluginMeta {
-	m := pluginMeta{
-		Description: req.Description,
-		DisplayName: p.DisplayName,
-		AuthorName:  req.AuthorName,
-		AuthorEmail: req.AuthorEmail,
-		AuthorURL:   p.AuthorURL,
-		Homepage:    req.Homepage,
-		License:     req.License,
-		Keywords:    p.Keywords,
-		UserConfig:  string(p.UserConfig),
-		TypesPath:   p.TypesPath,
-	}
+	m := metaOf(p)
+	m.Description = req.Description
+	m.AuthorName = req.AuthorName
+	m.AuthorEmail = req.AuthorEmail
+	m.Homepage = req.Homepage
+	m.License = req.License
 	if req.Types != nil {
 		m.TypesPath = *req.Types
 	}
@@ -463,24 +457,40 @@ type badRequestError struct{ msg string }
 
 func (e *badRequestError) Error() string { return e.msg }
 
-// updatePluginMeta validates and stores the plugin's manifest metadata, bumps
-// the version when the published plugin.json changes (Claude Code only
-// updates an installed plugin when its version changes: minor for a
-// userConfig change, which asks users for new settings, else patch) and
-// re-materializes git. Shared by REST and MCP.
-func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, m pluginMeta) (*Plugin, error) {
-	if err := validatePluginMeta(&m); err != nil {
-		return nil, &badRequestError{err.Error()}
-	}
-	if m.Description == "" {
-		return nil, &badRequestError{"description is required"}
-	}
-	kind, changed := metaBumpKind(p, &m)
+// updatePluginMeta stores the plugin's manifest metadata. merge builds the new
+// values from the plugin's current row, which is read under the plugin row
+// lock (like hook approve/withdraw take it), so a concurrent version bump or
+// edit is never overwritten with stale values. The version is bumped only
+// when the published plugin.json changes (Claude Code only updates an
+// installed plugin when its version changes): minor for a userConfig change,
+// which asks users for new settings, else patch. Shared by REST and MCP.
+func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, merge func(cur *Plugin) pluginMeta) (*Plugin, error) {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := lockPluginRow(ctx, tx, p.ID); err != nil {
+		return nil, err
+	}
+	// Read after the lock: every writer that holds it has committed.
+	cur, err := a.loadPluginByName(ctx, p.Name)
+	if err != nil {
+		return nil, err
+	}
+	prev := metaOf(cur)
+	m := merge(cur)
+	if err := validatePluginMetaChange(&m, &prev); err != nil {
+		return nil, &badRequestError{err.Error()}
+	}
+	if m.Description == "" {
+		return nil, &badRequestError{"description is required"}
+	}
+	hookFiles, err := queryHookFiles(ctx, tx, cur.ID)
+	if err != nil {
+		return nil, err
+	}
+	kind, changed := a.metaBumpKind(cur, &m, hookFiles)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE plugins
 		   SET description = $1,
@@ -491,12 +501,11 @@ func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, m pluginMeta) (*P
 		       updated_at = now()
 		 WHERE id = $11
 	`, m.Description, m.AuthorName, m.AuthorEmail, m.Homepage, m.License,
-		m.DisplayName, m.AuthorURL, keywordsJSON(m.Keywords), m.UserConfig, m.TypesPath, p.ID); err != nil {
+		m.DisplayName, m.AuthorURL, keywordsJSON(m.Keywords), m.UserConfig, m.TypesPath, cur.ID); err != nil {
 		return nil, err
 	}
 	if changed {
-		bumped := *p
-		if err := a.bumpAndPersistPluginVersion(ctx, tx, &bumped, kind); err != nil {
+		if err := a.bumpAndPersistPluginVersion(ctx, tx, cur, kind); err != nil {
 			return nil, err
 		}
 	}
@@ -513,22 +522,21 @@ func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, m pluginMeta) (*P
 	return updated, nil
 }
 
-// metaBumpKind reports whether m changes what plugin.json says, and how much.
-func metaBumpKind(p *Plugin, m *pluginMeta) (semver.BumpKind, bool) {
-	if m.UserConfig != normalizedOrEmpty(string(p.UserConfig)) {
+// metaBumpKind reports whether m changes the published plugin.json, and how
+// much. It compares the rendered manifests, so a value that is not rendered
+// (a types file that is not published yet) or only differs in spaces is no
+// change.
+func (a *App) metaBumpKind(cur *Plugin, m *pluginMeta, hookFiles []HookFile) (semver.BumpKind, bool) {
+	next := *cur
+	next.Description, next.DisplayName = m.Description, m.DisplayName
+	next.AuthorName, next.AuthorEmail, next.AuthorURL = m.AuthorName, m.AuthorEmail, m.AuthorURL
+	next.Homepage, next.License, next.Keywords = m.Homepage, m.License, m.Keywords
+	next.UserConfig, next.TypesPath = json.RawMessage(m.UserConfig), m.TypesPath
+	before, after := a.manifestOf(cur, hookFiles), a.manifestOf(&next, hookFiles)
+	if !bytes.Equal(before.UserConfig, after.UserConfig) {
 		return semver.BumpMinor, true
 	}
-	same := m.Description == p.Description && m.DisplayName == p.DisplayName &&
-		m.AuthorName == p.AuthorName && m.AuthorEmail == p.AuthorEmail && m.AuthorURL == p.AuthorURL &&
-		m.Homepage == p.Homepage && m.License == p.License && m.TypesPath == p.TypesPath &&
-		keywordsJSON(m.Keywords) == keywordsJSON(p.Keywords)
-	return semver.BumpPatch, !same
-}
-
-func normalizedOrEmpty(s string) string {
-	n, err := normalizeUserConfig(json.RawMessage(s))
-	if err != nil {
-		return s
-	}
-	return n
+	b1, _ := json.Marshal(before)
+	b2, _ := json.Marshal(after)
+	return semver.BumpPatch, !bytes.Equal(b1, b2)
 }

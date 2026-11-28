@@ -80,7 +80,7 @@ function move(i: number, d: -1 | 1) {
             <input v-model="r.max" class="uc-input" inputmode="decimal" />
           </label>
         </template>
-        <label v-if="!r.sensitive" class="uc-field">
+        <label v-if="!r.sensitive || r.type === 'number' || r.type === 'boolean'" class="uc-field">
           <span class="uc-label">default{{ r.type === 'string' && r.multiple ? ' (one per line)' : '' }}</span>
           <select v-if="r.type === 'boolean'" v-model="r.defaultText" class="uc-input">
             <option value="">none</option>

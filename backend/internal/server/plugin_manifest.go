@@ -296,8 +296,7 @@ type pluginMeta struct {
 	TypesPath   string // "./hooks/....d.ts" or ""
 }
 
-// validatePluginMeta trims and checks every field.
-func validatePluginMeta(m *pluginMeta) error {
+func (m *pluginMeta) trim() {
 	m.Description = strings.TrimSpace(m.Description)
 	m.DisplayName = strings.TrimSpace(m.DisplayName)
 	m.AuthorName = strings.TrimSpace(m.AuthorName)
@@ -305,18 +304,54 @@ func validatePluginMeta(m *pluginMeta) error {
 	m.AuthorURL = strings.TrimSpace(m.AuthorURL)
 	m.Homepage = strings.TrimSpace(m.Homepage)
 	m.License = strings.TrimSpace(m.License)
-	if utf8.RuneCountInString(m.DisplayName) > maxDisplayNameLen {
+}
+
+// metaOf returns a plugin's stored metadata.
+func metaOf(p *Plugin) pluginMeta {
+	m := pluginMeta{
+		Description: p.Description,
+		DisplayName: p.DisplayName,
+		AuthorName:  p.AuthorName,
+		AuthorEmail: p.AuthorEmail,
+		AuthorURL:   p.AuthorURL,
+		Homepage:    p.Homepage,
+		License:     p.License,
+		Keywords:    p.Keywords,
+		UserConfig:  string(p.UserConfig),
+		TypesPath:   p.TypesPath,
+	}
+	m.trim()
+	return m
+}
+
+// validatePluginMeta trims and checks every field of a new plugin.
+func validatePluginMeta(m *pluginMeta) error { return validatePluginMetaChange(m, nil) }
+
+// validatePluginMetaChange trims and normalizes m and checks it. With prev
+// (the stored values) the author and URL rules apply only to what changes:
+// plugins created before these rules existed must stay editable.
+func validatePluginMetaChange(m *pluginMeta, prev *pluginMeta) error {
+	m.trim()
+	if utf8.RuneCountInString(m.DisplayName) > maxDisplayNameLen &&
+		(prev == nil || m.DisplayName != prev.DisplayName) {
 		return fmt.Errorf("display name is too long (max %d chars)", maxDisplayNameLen)
 	}
-	if m.AuthorName == "" && (m.AuthorEmail != "" || m.AuthorURL != "") {
-		// The manifest's author object needs a name.
-		return errors.New("author name is required when an author email or URL is set")
+	authorChanged := prev == nil || m.AuthorName != prev.AuthorName ||
+		m.AuthorEmail != prev.AuthorEmail || m.AuthorURL != prev.AuthorURL
+	if authorChanged && m.AuthorName == "" && m.AuthorURL != "" {
+		// The manifest's author object needs a name (an email stands in for
+		// it, see manifestAuthorOf; a bare URL does not).
+		return errors.New("author name is required when an author URL is set")
 	}
-	if err := validateOptionalURL("author URL", m.AuthorURL); err != nil {
-		return err
+	if prev == nil || m.AuthorURL != prev.AuthorURL {
+		if err := validateOptionalURL("author URL", m.AuthorURL); err != nil {
+			return err
+		}
 	}
-	if err := validateOptionalURL("homepage", m.Homepage); err != nil {
-		return err
+	if prev == nil || m.Homepage != prev.Homepage {
+		if err := validateOptionalURL("homepage", m.Homepage); err != nil {
+			return err
+		}
 	}
 	kw, err := normalizeKeywords(m.Keywords)
 	if err != nil {
@@ -387,12 +422,18 @@ func userConfigRaw(s string) json.RawMessage {
 	return json.RawMessage(s)
 }
 
-// manifestAuthorOf builds the manifest's author object, or nil without a name.
+// manifestAuthorOf builds the manifest's author object. Claude Code requires
+// author.name: without a name the email stands in for it, and without either
+// there is no author.
 func manifestAuthorOf(p *Plugin) *marketplaceAuthor {
-	if p.AuthorName == "" {
+	name := p.AuthorName
+	if name == "" {
+		name = p.AuthorEmail
+	}
+	if name == "" {
 		return nil
 	}
-	return &marketplaceAuthor{Name: p.AuthorName, Email: p.AuthorEmail, URL: p.AuthorURL}
+	return &marketplaceAuthor{Name: name, Email: p.AuthorEmail, URL: p.AuthorURL}
 }
 
 // parseKeywords reads the stored keywords column; bad data reads as none.

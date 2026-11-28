@@ -34,6 +34,11 @@ describe('userConfig rows', () => {
     expect(fromRows([b])).toEqual({ b: { type: 'boolean', title: 'T', description: 'd' } })
   })
 
+  it('drops a secret flag left from a text type', () => {
+    const r = { ...emptyRow(), key: 'n', type: 'number' as const, title: 'N', description: 'd', sensitive: true, defaultText: '3' }
+    expect(fromRows([r])).toEqual({ n: { type: 'number', title: 'N', description: 'd', default: 3 } })
+  })
+
   it('names the first problem', () => {
     const ok = { ...emptyRow(), key: 'k', title: 'T', description: 'd' }
     expect(() => fromRows([{ ...ok, key: '1x' }])).toThrow(/key must start/)

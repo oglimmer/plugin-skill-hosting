@@ -95,7 +95,7 @@ const editForm = ref({
   authorUrl: '',
   homepage: '',
   license: '',
-  // Comma-separated in the form; a list in the API.
+  // One per line in the form (a keyword may contain a comma); a list in the API.
   keywords: '',
   types: '',
 })
@@ -430,7 +430,7 @@ function startEdit() {
     authorUrl: plugin.value.authorUrl ?? '',
     homepage: plugin.value.homepage ?? '',
     license: plugin.value.license ?? '',
-    keywords: (plugin.value.keywords ?? []).join(', '),
+    keywords: (plugin.value.keywords ?? []).join('\n'),
     types: plugin.value.types ?? '',
   }
   editUserConfig.value = toRows(plugin.value.userConfig)
@@ -460,7 +460,7 @@ async function saveEdit() {
     const { keywords, ...fields } = editForm.value
     await pluginStore.updatePlugin(plugin.value.name, {
       ...fields,
-      keywords: keywords.split(',').map((k) => k.trim()).filter((k) => k !== ''),
+      keywords: keywords.split('\n').map((k) => k.trim()).filter((k) => k !== ''),
       userConfig,
     })
     editing.value = false
@@ -1132,8 +1132,8 @@ watch(() => route.query.tab, (tab) => {
 
           <div class="pd-field">
             <label class="pd-field__label" for="pd-keywords">keywords</label>
-            <input id="pd-keywords" v-model="editForm.keywords" class="pd-field__input" placeholder="yagni, refactoring" />
-            <p class="pd-field__hint">comma-separated, up to 20.</p>
+            <textarea id="pd-keywords" v-model="editForm.keywords" class="pd-field__input" rows="3" placeholder="yagni&#10;refactoring" spellcheck="false"></textarea>
+            <p class="pd-field__hint">one per line, up to 20.</p>
           </div>
 
           <div class="pd-field">

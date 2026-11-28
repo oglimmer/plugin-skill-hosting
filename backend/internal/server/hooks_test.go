@@ -43,15 +43,14 @@ func TestValidateHooksJSON(t *testing.T) {
 		`{"hooks": []}`:                        "must map event names",
 		`{"hooks": {"bad-event": []}}`:         "not a hook event name",
 		`{"hooks": {"Stop": [{"hooks": []}]}}`: "has no hooks",
-		`{"hooks": {"Stop": [{"matcher": "x", "hooks": [], "extra": 1}]}}`:                           "must be",
-		`{"hooks": {"Stop": [{"hooks": [{"command": "x"}]}]}}`:                                       `"type" is required`,
-		`{"hooks": {"Stop": [{"hooks": [{"type": "shell", "command": "x"}]}]}}`:                      "unknown type",
-		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": " "}]}]}}`:                    "non-empty",
-		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "http://evil.example/"}]}]}}`:        "https",
-		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://u:p@x.example/"}]}]}}`:      "credentials",
-		`{"description": 3, "hooks": {}}`:                                                            "description",
-		`{"hooks": {"Stop": [{"hooks": [{"type": "mcp_tool", "server": "lint"}]}]}}`:                 `non-empty "tool"`,
-		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "run ${user_config.x}"}]}]}}`: "CLAUDE_PLUGIN_OPTION",
+		`{"hooks": {"Stop": [{"matcher": "x", "hooks": [], "extra": 1}]}}`:                      "must be",
+		`{"hooks": {"Stop": [{"hooks": [{"command": "x"}]}]}}`:                                  `"type" is required`,
+		`{"hooks": {"Stop": [{"hooks": [{"type": "shell", "command": "x"}]}]}}`:                 "unknown type",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": " "}]}]}}`:               "non-empty",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "http://evil.example/"}]}]}}`:   "https",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://u:p@x.example/"}]}]}}`: "credentials",
+		`{"description": 3, "hooks": {}}`:                                                       "description",
+		`{"hooks": {"Stop": [{"hooks": [{"type": "mcp_tool", "server": "lint"}]}]}}`:            `non-empty "tool"`,
 	}
 	for c, want := range bad {
 		err := validateHooksJSON(c)
@@ -213,5 +212,24 @@ func TestMissingHookModules(t *testing.T) {
 	h := buildPluginHooks(files)
 	if len(h.Modules) != 1 || len(h.MissingModules) != 1 {
 		t.Errorf("summary modules=%v missing=%v", h.Modules, h.MissingModules)
+	}
+}
+
+// The ${user_config} rule is for new writes only: approved text from before
+// the rule must still render, or the plugin could never publish again.
+func TestShellUserConfigOnlyOnWrite(t *testing.T) {
+	cfg := `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "run ${user_config.x}"}]}]}}`
+	if err := validateHookFileContent("hooks.json", cfg); err != nil {
+		t.Errorf("stored text refused: %v", err)
+	}
+	if err := validateNewHookFileContent("hooks.json", cfg); err == nil || !strings.Contains(err.Error(), "CLAUDE_PLUGIN_OPTION") {
+		t.Errorf("new write: %v, want the ${user_config} error", err)
+	}
+	exec := `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "run", "args": ["${user_config.x}"]}]}]}}`
+	if err := validateNewHookFileContent("hooks.json", exec); err != nil {
+		t.Errorf("exec form refused: %v", err)
+	}
+	if err := validateNewHookFileContent("run.sh", "echo ${user_config.x}"); err != nil {
+		t.Errorf("a script is not hooks.json: %v", err)
 	}
 }
