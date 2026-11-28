@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"marketplace/internal/metrics"
-	"marketplace/internal/semver"
 )
 
 // maxSkillImportZipBytes caps the uploaded archive itself. It is generous
@@ -422,6 +421,14 @@ func extractSkillZip(buf []byte) (*parsedSkillImport, error) {
 			IsBinary: !isTextContent(data),
 		})
 	}
+	// Each path passed on its own; together they must still fit one tree.
+	paths := make([]string, len(out.Files))
+	for i, f := range out.Files {
+		paths[i] = f.Path
+	}
+	if c := findSkillPathSetClash(paths); c != nil {
+		return nil, errors.New(c.errorInSet("in the same archive"))
+	}
 	return out, nil
 }
 
@@ -484,12 +491,6 @@ func (a *App) handleImportSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	priorSkillCount, err := a.pluginSkillCount(r.Context(), p.ID)
-	if err != nil {
-		serverErr(w, r, err, "db error")
-		return
-	}
-
 	tx, err := a.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		serverErr(w, r, err, "db error")
@@ -502,6 +503,11 @@ func (a *App) handleImportSkill(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	priorSkillCount, err := a.pluginSkillCount(r.Context(), tx, p.ID)
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
 	var id string
 	if err := tx.QueryRowContext(r.Context(), `
 		INSERT INTO skills (plugin_id, name, description, body, extra_frontmatter, created_by, updated_by)
@@ -530,16 +536,9 @@ func (a *App) handleImportSkill(w http.ResponseWriter, r *http.Request) {
 		serverErr(w, r, err, "db error")
 		return
 	}
-	if priorSkillCount == 0 {
-		if err := a.touchPluginUpdatedAt(r.Context(), tx, p.ID); err != nil {
-			serverErr(w, r, err, "db error")
-			return
-		}
-	} else {
-		if err := a.bumpAndPersistPluginVersion(r.Context(), tx, p, semver.BumpMajor); err != nil {
-			serverErr(w, r, err, "db error")
-			return
-		}
+	if err := a.bumpAndPersistPluginVersion(r.Context(), tx, p, skillAddBumpKind(priorSkillCount)); err != nil {
+		serverErr(w, r, err, "db error")
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		serverErr(w, r, err, "db error")

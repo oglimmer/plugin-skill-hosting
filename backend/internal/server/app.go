@@ -208,6 +208,10 @@ type Skill struct {
 	// FrontmatterError says why.
 	FrontmatterInvalid bool   `json:"frontmatterInvalid,omitempty"`
 	FrontmatterError   string `json:"frontmatterError,omitempty"`
+	// FileConflicts is computed on read: supporting files the render leaves
+	// out because another file of the skill needs that path to be a folder
+	// ("ref" next to "ref/x.md", stored before such clashes were refused).
+	FileConflicts []string `json:"fileConflicts,omitempty"`
 }
 
 type SkillVersion struct {

@@ -25,6 +25,12 @@ type moveSkillReq struct {
 	TargetPlugin string `json:"targetPlugin"`
 }
 
+// skillFilePathsColumn selects the paths of a skill's supporting files, one
+// per line (a path cannot hold a line break), so querySkills can report the
+// files the render leaves out (Skill.FileConflicts) without a second query.
+const skillFilePathsColumn = `(SELECT COALESCE(string_agg(f.path, E'\n' ORDER BY f.path), '')
+		         FROM skill_files f WHERE f.skill_id = s.id)`
+
 // loadSkillsForPlugin returns active (non-soft-deleted) skills with audit metadata.
 func (a *App) loadSkillsForPlugin(ctx context.Context, pluginID string) ([]Skill, error) {
 	return a.querySkills(ctx, `
@@ -34,7 +40,8 @@ func (a *App) loadSkillsForPlugin(ctx context.Context, pluginID string) ([]Skill
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error,
+		       `+skillFilePathsColumn+`
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -54,7 +61,8 @@ func (a *App) loadDeletedSkillsForPlugin(ctx context.Context, pluginID string) (
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error,
+		       `+skillFilePathsColumn+`
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -81,14 +89,18 @@ func (a *App) querySkills(ctx context.Context, query string, args ...interface{}
 		var lockedBy, lockedByName, lockSource sql.NullString
 		var auditPendingToken sql.NullString
 		var auditPendingAt sql.NullTime
+		var filePaths string
 		if err := rows.Scan(&s.ID, &s.PluginID, &s.Name, &s.Description, &s.Body, &s.ExtraFrontmatter,
 			&s.CreatedAt, &s.UpdatedAt,
 			&createdBy, &createdByName,
 			&updatedBy, &updatedByName,
 			&deletedAt, &deletedBy, &deletedByName,
 			&lockedAt, &lockedBy, &lockedByName, &lockSource, &s.LockReason,
-			&auditPendingToken, &auditPendingAt, &s.AuditPendingError); err != nil {
+			&auditPendingToken, &auditPendingAt, &s.AuditPendingError, &filePaths); err != nil {
 			return nil, err
+		}
+		if filePaths != "" {
+			s.FileConflicts = skillFileConflictsOf(strings.Split(filePaths, "\n"))
 		}
 		s.AuditPending = auditPendingToken.Valid
 		s.AuditPendingToken = auditPendingToken.String
@@ -159,7 +171,8 @@ func (a *App) loadActiveSkill(ctx context.Context, pluginID, name string) (*Skil
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error,
+		       `+skillFilePathsColumn+`
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -185,7 +198,8 @@ func (a *App) loadSkillByID(ctx context.Context, id string) (*Skill, error) {
 		       s.updated_by, uu.username,
 		       s.deleted_at, s.deleted_by, du.username,
 		       s.locked_at, s.locked_by, lu.username, s.lock_source, s.lock_reason,
-		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error
+		       s.audit_pending_token::text, s.audit_pending_at, s.audit_pending_error,
+		       `+skillFilePathsColumn+`
 		FROM skills s
 		LEFT JOIN users cu ON cu.id = s.created_by
 		LEFT JOIN users uu ON uu.id = s.updated_by
@@ -262,12 +276,26 @@ func (a *App) loadActiveSkillOrRespond(w http.ResponseWriter, r *http.Request, p
 
 // pluginSkillCount returns the number of skills (including soft-deleted) ever
 // stored for a plugin. Used to decide whether the next skill add is the
-// "first" one (no version bump) or a subsequent one.
-func (a *App) pluginSkillCount(ctx context.Context, pluginID string) (int, error) {
+// "first" one or a subsequent one (skillAddBumpKind). q may be a transaction.
+func (a *App) pluginSkillCount(ctx context.Context, q db.Exec, pluginID string) (int, error) {
 	var n int
-	err := a.DB.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM skills WHERE plugin_id = $1`, pluginID).Scan(&n)
 	return n, err
+}
+
+// skillAddBumpKind is the version bump for adding a skill to a plugin that
+// held priorSkillCount skills before. Every add bumps: Claude Code only pulls a
+// plugin again when its version changes, so a client that installed the plugin
+// while it was still empty would otherwise never receive its first skill. The
+// first skill bumps the patch (0.1.0 -> 0.1.1): the plugin only now gets
+// content, and its starting version stays recognisable. Every later add
+// changes what an existing install holds, so it bumps the major.
+func skillAddBumpKind(priorSkillCount int) semver.BumpKind {
+	if priorSkillCount == 0 {
+		return semver.BumpPatch
+	}
+	return semver.BumpMajor
 }
 
 func (a *App) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
@@ -292,17 +320,11 @@ func (a *App) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	priorSkillCount, err := a.pluginSkillCount(r.Context(), p.ID)
-	if err != nil {
-		serverErr(w, r, err, "db error")
-		return
-	}
-
 	extra := ""
 	if req.ExtraFrontmatter != nil {
 		extra = *req.ExtraFrontmatter
 	}
-	extra, err = validateSkillExtraFrontmatter(extra)
+	extra, err := validateSkillExtraFrontmatter(extra)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -320,6 +342,11 @@ func (a *App) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	priorSkillCount, err := a.pluginSkillCount(r.Context(), tx, p.ID)
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
 	var id string
 	err = tx.QueryRowContext(r.Context(), `
 		INSERT INTO skills (plugin_id, name, description, body, extra_frontmatter, created_by, updated_by)
@@ -333,19 +360,10 @@ func (a *App) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 		serverErr(w, r, err, "db error")
 		return
 	}
-	// First skill in the plugin: no version bump (the plugin's initial
-	// version is its debut version), but still advance updated_at so listings
-	// re-sort. Subsequent additions bump major.
-	if priorSkillCount == 0 {
-		if err := a.touchPluginUpdatedAt(r.Context(), tx, p.ID); err != nil {
-			serverErr(w, r, err, "db error")
-			return
-		}
-	} else {
-		if err := a.bumpAndPersistPluginVersion(r.Context(), tx, p, semver.BumpMajor); err != nil {
-			serverErr(w, r, err, "db error")
-			return
-		}
+	// The first skill bumps the patch, later ones the major (skillAddBumpKind).
+	if err := a.bumpAndPersistPluginVersion(r.Context(), tx, p, skillAddBumpKind(priorSkillCount)); err != nil {
+		serverErr(w, r, err, "db error")
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		serverErr(w, r, err, "db error")
@@ -880,6 +898,18 @@ func (a *App) handleRevertSkill(w http.ResponseWriter, r *http.Request) {
 	// so the new "revert" version row captures the just-restored state.
 	if err := restoreSkillFilesFromVersion(r.Context(), tx, skillID, targetVersionID); err != nil {
 		serverErr(w, r, err, "db error")
+		return
+	}
+	// A snapshot taken before path clashes were refused may hold one. The
+	// UPDATE above holds the skill row lock, so no concurrent file write can
+	// slip in between this check and the commit.
+	restoredPaths, err := querySkillFilePaths(r.Context(), tx, skillID)
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	if c := findSkillPathSetClash(restoredPaths); c != nil {
+		writeErr(w, http.StatusConflict, "cannot revert: "+c.errorInSet("in that version"))
 		return
 	}
 	if err := a.recordSkillVersion(r.Context(), tx, skillID, "revert", skillName, targetDesc, targetBody, targetExtra, user.ID); err != nil {

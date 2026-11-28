@@ -20,6 +20,7 @@ import Endpoint from '../Endpoint.vue'
       <ul class="dev-list">
         <li><strong>Remote only</strong> — <code>type</code> is <code>http</code> (default) or <code>sse</code>. There are no stdio servers: they would run a command on every installing user's machine.</li>
         <li><strong>https URL</strong> — <code>url</code> must be an absolute <code>https://</code> URL; plain <code>http://</code> is accepted only for <code>localhost</code> / <code>127.0.0.1</code> / <code>::1</code>. Credentials, query strings and fragments are refused.</li>
+        <li><strong>Settings references</strong> — the url may use <code>${user_config.KEY}</code> (in the path; not in the host), but only for an option the plugin's userConfig declares; anything else is refused with <code>400</code> ("add the setting first"). The approve also needs the option in the <em>published</em> <code>plugin.json</code>: while a new setting waits for the hooks review the approve is refused with <code>409</code> (and an admin's create or edit stays pending).</li>
         <li><strong>No headers, no env</strong> — the file is published to git, so it must not hold secrets.</li>
         <li><strong>Admin approval</strong> — <code>.mcp.json</code> is rendered only from each server's approved type/url. A non-admin's new server, or a non-admin's change of type/url, is <code>pending</code>: a new server is left out, a changed one keeps its last approved values. An admin's create, or a type/url an admin sets, is approved at once; an admin edit that keeps someone else's pending type/url does not approve it. Description edits need no approval.</li>
         <li><strong>Version</strong> — bumped only when <code>.mcp.json</code> changes: <strong>major</strong> when a server is published or withdrawn, <strong>minor</strong> when a published type/url changes.</li>
@@ -99,7 +100,7 @@ import Endpoint from '../Endpoint.vue'
       </template>
       <template #errors>
         <ul class="dev-list">
-          <li><code>400</code> — invalid name, type or url</li>
+          <li><code>400</code> — invalid name, type or url, or the url references a setting the plugin does not declare</li>
           <li><code>404</code> — plugin not found</li>
           <li><code>409</code> — a server with that name already exists in the plugin</li>
         </ul>
@@ -152,7 +153,7 @@ import Endpoint from '../Endpoint.vue'
           <li><code>400</code> — body does not name a type and url</li>
           <li><code>403</code> — caller is not an admin</li>
           <li><code>404</code> — plugin or server not found</li>
-          <li><code>409</code> — the server changed since it was loaded, or nothing is pending</li>
+          <li><code>409</code> — the server changed since it was loaded, nothing is pending, or the url references a setting that is not declared or not published yet (approve the plugin's hooks first)</li>
         </ul>
       </template>
     </Endpoint>

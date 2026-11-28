@@ -345,6 +345,55 @@ func publishedPtr(s *MCPServer) *mcpJSONEntry {
 	return nil
 }
 
+// loadUserConfigAndHooks reads a plugin's userConfig texts and hook files in
+// tx, which holds the plugin row lock.
+func loadUserConfigAndHooks(ctx context.Context, tx *sql.Tx, pluginID string) (hooksUserConfig, []HookFile, error) {
+	uc, err := loadHooksUserConfig(ctx, tx, pluginID)
+	if err != nil {
+		return hooksUserConfig{}, nil, err
+	}
+	files, err := queryHookFiles(ctx, tx, pluginID)
+	if err != nil {
+		return hooksUserConfig{}, nil, err
+	}
+	return uc, files, nil
+}
+
+// checkMCPServerUserConfigRefs is the save-time check of a server url: every
+// ${user_config.KEY} must name an option of the live userConfig (else a
+// *userConfigRefError, a 400). It takes the plugin row lock in tx first, the
+// lock updatePluginMeta holds while it checks that no referenced option is
+// removed. approve is the caller's wish to publish the url at once (an
+// admin's REST write); it comes back false when the url references a key
+// that the published plugin.json does not declare yet (a settings change
+// that waits for the hooks review), so the server is saved pending instead
+// and the approve action explains why it has to wait.
+//
+// A sensitive option may be referenced: the plugins reference allows
+// ${user_config.KEY} in a remote server's url and only limits sensitive
+// values in skill and agent content. The value is substituted on the
+// user's machine and never reaches git.
+func checkMCPServerUserConfigRefs(ctx context.Context, tx *sql.Tx, pluginID, rawURL string, approve bool) (bool, error) {
+	if err := lockPluginRow(ctx, tx, pluginID); err != nil {
+		return false, err
+	}
+	refs := userConfigRefs(rawURL)
+	if len(refs) == 0 {
+		return approve, nil
+	}
+	uc, files, err := loadUserConfigAndHooks(ctx, tx, pluginID)
+	if err != nil {
+		return false, err
+	}
+	if err := checkUserConfigRefs("url", refs, uc.Live); err != nil {
+		return false, err
+	}
+	if approve && checkPublishedUserConfigRefs("url", refs, uc.Live, uc.published(files)) != nil {
+		approve = false
+	}
+	return approve, nil
+}
+
 // bumpForPublishChange bumps and persists the plugin version inside tx when
 // the published snapshot changes. It updates p.Version only via the returned
 // copy, so the caller applies it after a successful commit.
@@ -371,6 +420,9 @@ func (a *App) insertMCPServer(ctx context.Context, p *Plugin, f mcpServerFields,
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if approve, err = checkMCPServerUserConfigRefs(ctx, tx, p.ID, f.URL, approve); err != nil {
+		return false, err
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO mcp_servers (plugin_id, name, type, url, description, created_by, updated_by,
@@ -411,6 +463,12 @@ func (a *App) updateMCPServerRow(ctx context.Context, p *Plugin, existing *MCPSe
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// The plugin row lock comes first (as in every MCP server write and in
+	// updatePluginMeta), so the userConfig cannot change under the
+	// reference check below.
+	if err := lockPluginRow(ctx, tx, p.ID); err != nil {
+		return false, err
+	}
 	// Lock the row and read the snapshot inside the transaction, so the bump
 	// is computed from the state this write replaces.
 	var old *mcpJSONEntry
@@ -423,6 +481,15 @@ func (a *App) updateMCPServerRow(ctx context.Context, p *Plugin, existing *MCPSe
 	}
 	if oldType.Valid && oldURL.Valid {
 		old = &mcpJSONEntry{Type: oldType.String, URL: oldURL.String}
+	}
+	// An unchanged url is not checked again: a reference that was already
+	// dangling must not block a type or description edit. An admin's edit
+	// that keeps the url publishes no url it did not publish before (a
+	// pending url is kept pending, see below).
+	if f.URL != liveURL {
+		if approve, err = checkMCPServerUserConfigRefs(ctx, tx, p.ID, f.URL, approve); err != nil {
+			return false, err
+		}
 	}
 
 	// An admin's edit approves only values the admin typed in. A field is
@@ -476,8 +543,10 @@ var errMCPServerStale = errors.New("the mcp server changed since you loaded it: 
 var errMCPServerNothingPending = errors.New("the mcp server has no change waiting for approval")
 
 // approveMCPServerRow copies the live type/url into the approved snapshot, but
-// only if they still equal what the admin saw (expType/expURL). It reports
-// whether the published .mcp.json changed.
+// only if they still equal what the admin saw (expType/expURL) and every
+// ${user_config.KEY} of the url is declared in the published and the live
+// userConfig (else a *userConfigRefError, a 409). It reports whether the
+// published .mcp.json changed.
 func (a *App) approveMCPServerRow(ctx context.Context, p *Plugin, id, expType, expURL string, user *User) (bool, error) {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -485,6 +554,9 @@ func (a *App) approveMCPServerRow(ctx context.Context, p *Plugin, id, expType, e
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := lockPluginRow(ctx, tx, p.ID); err != nil {
+		return false, err
+	}
 	var liveType, liveURL string
 	var oldType, oldURL sql.NullString
 	if err := tx.QueryRowContext(ctx,
@@ -502,6 +574,18 @@ func (a *App) approveMCPServerRow(ctx context.Context, p *Plugin, id, expType, e
 	next := &mcpJSONEntry{Type: liveType, URL: liveURL}
 	if old != nil && *old == *next {
 		return false, errMCPServerNothingPending
+	}
+	// The url goes into .mcp.json next to the plugin.json that is published
+	// now: every key it references must be declared there, and in the live
+	// userConfig (else the next settings publish would drop it).
+	if refs := userConfigRefs(liveURL); len(refs) > 0 {
+		uc, files, err := loadUserConfigAndHooks(ctx, tx, p.ID)
+		if err != nil {
+			return false, err
+		}
+		if err := checkPublishedUserConfigRefs("url", refs, uc.Live, uc.published(files)); err != nil {
+			return false, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE mcp_servers SET approved_type = type, approved_url = url,
@@ -712,6 +796,11 @@ func (a *App) handleCreateMCPServer(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, errMCPServerExists.Error())
 			return
 		}
+		var refErr *userConfigRefError
+		if errors.As(err, &refErr) {
+			writeErr(w, http.StatusBadRequest, refErr.msg)
+			return
+		}
 		serverErr(w, r, err, "db error")
 		return
 	}
@@ -758,6 +847,11 @@ func (a *App) handleUpdateMCPServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	published, err := a.updateMCPServerRow(r.Context(), p, existing, f, user, user.IsAdmin)
+	var refErr *userConfigRefError
+	if errors.As(err, &refErr) {
+		writeErr(w, http.StatusBadRequest, refErr.msg)
+		return
+	}
 	if err != nil {
 		serverErr(w, r, err, "db error")
 		return
@@ -795,8 +889,9 @@ func (a *App) handleApproveMCPServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	published, err := a.approveMCPServerRow(r.Context(), p, existing.ID, req.Type, req.URL, user)
+	var refErr *userConfigRefError
 	switch {
-	case errors.Is(err, errMCPServerStale), errors.Is(err, errMCPServerNothingPending):
+	case errors.Is(err, errMCPServerStale), errors.Is(err, errMCPServerNothingPending), errors.As(err, &refErr):
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	case errors.Is(err, sql.ErrNoRows):

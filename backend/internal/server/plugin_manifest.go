@@ -59,6 +59,14 @@ func boolVal(b *bool) bool { return b != nil && *b }
 // JSON with the options in the order given. Empty input (or null) means no
 // options and returns "{}".
 func normalizeUserConfig(raw json.RawMessage) (string, error) {
+	return normalizeUserConfigRules(raw, true)
+}
+
+// normalizeUserConfigRules is normalizeUserConfig; with strict false it skips
+// the rules added later (choices need a default among them or required: true,
+// no control/invisible/bidi characters in the texts), so a userConfig stored
+// before them still normalizes. See validatePluginMetaChange.
+func normalizeUserConfigRules(raw json.RawMessage, strict bool) (string, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
 		return "{}", nil
@@ -94,7 +102,7 @@ func normalizeUserConfig(raw json.RawMessage) (string, error) {
 		if err := dec.Decode(&entry); err != nil {
 			return "", fmt.Errorf("userConfig.%s: %v", key, err)
 		}
-		opt, err := validateUserConfigOption(key, entry)
+		opt, err := validateUserConfigOption(key, entry, strict)
 		if err != nil {
 			return "", err
 		}
@@ -128,7 +136,7 @@ func encodeNoEscape(w *bytes.Buffer, v any) error {
 	return nil
 }
 
-func validateUserConfigOption(key string, entry json.RawMessage) (*userConfigOption, error) {
+func validateUserConfigOption(key string, entry json.RawMessage, strict bool) (*userConfigOption, error) {
 	where := "userConfig." + key
 	d := json.NewDecoder(bytes.NewReader(entry))
 	d.DisallowUnknownFields()
@@ -182,7 +190,54 @@ func validateUserConfigOption(key string, entry json.RawMessage) (*userConfigOpt
 			return nil, err
 		}
 	}
+	if strict {
+		if err := checkUserConfigOptionStrict(where, &o); err != nil {
+			return nil, err
+		}
+	}
 	return &o, nil
+}
+
+// checkUserConfigOptionStrict applies the rules Claude Code enforces beyond
+// the shape: no control, invisible or bidi characters in the texts (see
+// unsafeRuneRanges), and choices need a default among them or required:
+// true, else Claude Code refuses to load the plugin. o has passed the shape
+// checks. A choice is named by its position, never echoed.
+func checkUserConfigOptionStrict(where string, o *userConfigOption) error {
+	if err := checkSafeText(`"title"`, o.Title); err != nil {
+		return fmt.Errorf("%s: %v", where, err)
+	}
+	if err := checkSafeText(`"description"`, o.Description); err != nil {
+		return fmt.Errorf("%s: %v", where, err)
+	}
+	for i, c := range o.Options {
+		if err := checkSafeText(fmt.Sprintf(`choice %d of "options"`, i+1), c); err != nil {
+			return fmt.Errorf("%s: %v", where, err)
+		}
+	}
+	if len(o.Default) > 0 {
+		var v any
+		_ = json.Unmarshal(o.Default, &v)
+		switch dv := v.(type) {
+		case string:
+			if err := checkSafeText(`"default"`, dv); err != nil {
+				return fmt.Errorf("%s: %v", where, err)
+			}
+		case []any:
+			for i, e := range dv {
+				if s, ok := e.(string); ok {
+					if err := checkSafeText(fmt.Sprintf(`item %d of "default"`, i+1), s); err != nil {
+						return fmt.Errorf("%s: %v", where, err)
+					}
+				}
+			}
+		}
+	}
+	if o.Options != nil && len(o.Default) == 0 && !boolVal(o.Required) {
+		// validateUserConfigDefault already holds a default to the choices.
+		return fmt.Errorf(`%s: a field with "options" needs a "default" among them, or "required": true`, where)
+	}
+	return nil
 }
 
 func validateUserConfigDefault(where string, o *userConfigOption) error {
@@ -332,9 +387,13 @@ func validatePluginMeta(m *pluginMeta) error { return validatePluginMetaChange(m
 // plugins created before these rules existed must stay editable.
 func validatePluginMetaChange(m *pluginMeta, prev *pluginMeta) error {
 	m.trim()
-	if utf8.RuneCountInString(m.DisplayName) > maxDisplayNameLen &&
-		(prev == nil || m.DisplayName != prev.DisplayName) {
-		return fmt.Errorf("display name is too long (max %d chars)", maxDisplayNameLen)
+	if prev == nil || m.DisplayName != prev.DisplayName {
+		if utf8.RuneCountInString(m.DisplayName) > maxDisplayNameLen {
+			return fmt.Errorf("display name is too long (max %d chars)", maxDisplayNameLen)
+		}
+		if err := checkSafeText("display name", m.DisplayName); err != nil {
+			return err
+		}
 	}
 	authorChanged := prev == nil || m.AuthorName != prev.AuthorName ||
 		m.AuthorEmail != prev.AuthorEmail || m.AuthorURL != prev.AuthorURL
@@ -361,9 +420,19 @@ func validatePluginMetaChange(m *pluginMeta, prev *pluginMeta) error {
 	if m.UserConfig == "" {
 		m.UserConfig = "{}"
 	}
-	uc, err := normalizeUserConfig(json.RawMessage(m.UserConfig))
+	// The rules added later (see normalizeUserConfigRules) apply only when
+	// the userConfig changes: older clients send the stored userConfig back
+	// with every save, and a plugin stored before the rules must stay
+	// editable. A changed userConfig must pass them as a whole, so an option
+	// that breaks them has to be fixed with the first change.
+	uc, err := normalizeUserConfigRules(json.RawMessage(m.UserConfig), false)
 	if err != nil {
 		return err
+	}
+	if prev == nil || !sameUserConfig(uc, prev.UserConfig) {
+		if _, err := normalizeUserConfig(json.RawMessage(uc)); err != nil {
+			return err
+		}
 	}
 	m.UserConfig = uc
 	tp, err := normalizeTypesPath(m.TypesPath)

@@ -163,8 +163,17 @@ func TestWriteAgentsToWorkTree(t *testing.T) {
 		t.Errorf("worker.md missing: %v", err)
 	}
 
-	// A name that is not a slug must never reach the file system.
-	if err := writeAgentsToWorkTree(dir, "", []Agent{{Name: "../escape", Description: "d", Body: "b"}}); err == nil {
-		t.Error("expected an error for a non-slug agent name")
+	// A name that is not a slug must never reach the file system. It skips
+	// only that agent: the rest of the plugin still renders.
+	other := t.TempDir()
+	bad := []Agent{{Name: "../escape", Description: "d", Body: "b"}, {Name: "fine", Description: "d", Body: "b"}}
+	if err := writeAgentsToWorkTree(other, "", bad); err != nil {
+		t.Fatalf("a bad agent name must not fail the render: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(other, "escape.md")); !os.IsNotExist(err) {
+		t.Errorf("non-slug agent name reached the file system (stat err = %v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(other, "agents", "fine.md")); err != nil {
+		t.Errorf("the valid agent next to a bad one is missing: %v", err)
 	}
 }

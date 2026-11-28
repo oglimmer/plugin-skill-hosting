@@ -3,11 +3,11 @@ import { onMounted, onUnmounted, ref, computed, watch } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { api, errMsg, errStatus } from '../api'
-import type { Agent, McpServer, McpServerType, Skill } from '../types'
+import type { Agent, McpServer, McpServerType, Skill, UserConfig } from '../types'
 import ErrorAlert from '../components/ErrorAlert.vue'
 import PluginHooksTab from '../components/PluginHooksTab.vue'
 import UserConfigEditor from '../components/UserConfigEditor.vue'
-import { envName, fromRows, toRows, type UserConfigRow } from '../userConfig'
+import { envName, fromRows, rowErrors, toRows, userConfigChanged, type UserConfigRow } from '../userConfig'
 import ErrorView from './ErrorView.vue'
 import { useAuthStore } from '../stores/auth'
 import { usePluginStore } from '../stores/plugins'
@@ -100,6 +100,14 @@ const editForm = ref({
   types: '',
 })
 const editUserConfig = ref<UserConfigRow[]>([])
+// The rows as loaded when the form opened: userConfig is sent only when the
+// editor's rows differ from these (see userConfigChanged), so saving other
+// metadata never rewrites it.
+let loadedUserConfig: UserConfigRow[] = []
+// Set by a save the settings refused: the editor then marks each bad row,
+// live while it is fixed.
+const showUserConfigErrors = ref(false)
+const userConfigErrors = computed(() => (showUserConfigErrors.value ? rowErrors(editUserConfig.value) : []))
 const userConfigEntries = computed(() => Object.entries(plugin.value?.userConfig ?? {}))
 
 const isOwner = computed(() =>
@@ -452,6 +460,8 @@ function startEdit() {
     types: plugin.value.types ?? '',
   }
   editUserConfig.value = toRows(plugin.value.userConfig)
+  loadedUserConfig = [...editUserConfig.value]
+  showUserConfigErrors.value = false
   editError.value = ''
   editing.value = true
   // Switch to the tab that holds the form so it isn't hidden.
@@ -466,12 +476,15 @@ function cancelEdit() {
 async function saveEdit() {
   if (!plugin.value) return
   editError.value = ''
-  let userConfig
-  try {
-    userConfig = fromRows(editUserConfig.value)
-  } catch (e: unknown) {
-    editError.value = errMsg(e)
-    return
+  let userConfig: UserConfig | undefined
+  if (userConfigChanged(editUserConfig.value, loadedUserConfig)) {
+    try {
+      userConfig = fromRows(editUserConfig.value)
+    } catch (e: unknown) {
+      showUserConfigErrors.value = true
+      editError.value = `settings: ${errMsg(e)}`
+      return
+    }
   }
   saving.value = true
   try {
@@ -479,7 +492,8 @@ async function saveEdit() {
     await pluginStore.updatePlugin(plugin.value.name, {
       ...fields,
       keywords: keywords.split('\n').map((k) => k.trim()).filter((k) => k !== ''),
-      userConfig,
+      // Left out when the editor was not changed: the server keeps it.
+      ...(userConfig === undefined ? {} : { userConfig }),
     })
     editing.value = false
   } catch (e: unknown) {
@@ -1173,7 +1187,7 @@ watch(() => route.query.tab, (tab) => {
 
           <div class="pd-field">
             <span class="pd-field__label">settings (userConfig)</span>
-            <UserConfigEditor v-model="editUserConfig" />
+            <UserConfigEditor v-model="editUserConfig" :errors="userConfigErrors" />
             <p v-if="plugin.userConfigPendingHooksReview" class="pd-form__note" role="status">
               These settings are saved but not published yet: this plugin has approved hooks, and an admin must approve the hooks again.
             </p>

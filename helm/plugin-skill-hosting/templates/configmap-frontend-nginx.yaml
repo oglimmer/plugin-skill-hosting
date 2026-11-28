@@ -21,8 +21,9 @@ data:
                    text/xml application/xml application/xml+rss text/javascript
                    font/woff2 image/svg+xml;
 
-        # SPA only — /api, /git, /marketplace.json, /healthz are handled by
-        # the ingress and routed directly to the backend service.
+        # SPA only — /api, /git, /mcp, /marketplace.json, /healthz, /readyz,
+        # /oauth and /.well-known/oauth-* are handled by the ingress and
+        # routed directly to the backend service (see values.yaml).
 
         # Hashed build artifacts — safe to cache forever
         location /assets/ {

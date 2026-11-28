@@ -348,6 +348,20 @@ func (a *App) handleUpsertSkillFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	existingPaths, err := lockSkillFilePaths(r.Context(), tx, s.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, http.StatusNotFound, "skill not found")
+		return
+	}
+	if err != nil {
+		serverErr(w, r, err, "db error")
+		return
+	}
+	if c := findSkillPathClash(existingPaths, pth); c != nil {
+		writeErr(w, http.StatusConflict, c.errorWithExisting())
+		return
+	}
+
 	if _, err := tx.ExecContext(r.Context(), `
 		INSERT INTO skill_files (skill_id, path, content_text, content_blob, is_binary, size_bytes)
 		VALUES ($1, $2, $3, $4, $5, $6)

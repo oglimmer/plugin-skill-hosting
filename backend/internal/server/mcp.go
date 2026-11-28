@@ -102,6 +102,9 @@ type mcpSkillDetail struct {
 	Description string              `json:"description"`
 	Body        string              `json:"body"`
 	Files       []mcpSkillFileBrief `json:"files"`
+	// FileConflicts names files that are not published because another file
+	// of the skill needs their path to be a folder (Skill.FileConflicts).
+	FileConflicts []string `json:"fileConflicts,omitempty"`
 }
 
 type mcpListSkillFilesOut struct {
@@ -452,11 +455,12 @@ func (a *App) addToolGetSkill(s *mcp.Server) {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
 		out := mcpSkillDetail{
-			Plugin:      p.Name,
-			Name:        sk.Name,
-			Description: sk.Description,
-			Body:        sk.Body,
-			Files:       make([]mcpSkillFileBrief, 0, len(files)),
+			Plugin:        p.Name,
+			Name:          sk.Name,
+			Description:   sk.Description,
+			Body:          sk.Body,
+			Files:         make([]mcpSkillFileBrief, 0, len(files)),
+			FileConflicts: sk.FileConflicts,
 		}
 		for _, f := range files {
 			out.Files = append(out.Files, mcpSkillFileBrief{Path: f.Path, IsBinary: f.IsBinary, SizeBytes: f.SizeBytes})
@@ -490,11 +494,6 @@ func (a *App) addToolCreateSkill(s *mcp.Server) {
 			return nil, zero, err
 		}
 
-		priorSkillCount, err := a.pluginSkillCount(ctx, p.ID)
-		if err != nil {
-			return nil, zero, fmt.Errorf("db error: %w", err)
-		}
-
 		tx, err := a.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
@@ -506,6 +505,10 @@ func (a *App) addToolCreateSkill(s *mcp.Server) {
 			}
 		}()
 
+		priorSkillCount, err := a.pluginSkillCount(ctx, tx, p.ID)
+		if err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
 		var id string
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO skills (plugin_id, name, description, body, created_by, updated_by)
@@ -520,14 +523,8 @@ func (a *App) addToolCreateSkill(s *mcp.Server) {
 		if err := a.recordSkillVersion(ctx, tx, id, "create", name, in.Description, in.Body, "", user.ID); err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
-		if priorSkillCount == 0 {
-			if err := a.touchPluginUpdatedAt(ctx, tx, p.ID); err != nil {
-				return nil, zero, fmt.Errorf("db error: %w", err)
-			}
-		} else {
-			if err := a.bumpAndPersistPluginVersion(ctx, tx, p, semver.BumpMajor); err != nil {
-				return nil, zero, fmt.Errorf("db error: %w", err)
-			}
+		if err := a.bumpAndPersistPluginVersion(ctx, tx, p, skillAddBumpKind(priorSkillCount)); err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
@@ -752,6 +749,17 @@ func (a *App) addToolUpsertSkillFile(s *mcp.Server) {
 				_ = tx.Rollback()
 			}
 		}()
+
+		existingPaths, err := lockSkillFilePaths(ctx, tx, sk.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, zero, fmt.Errorf("skill %q not found", sk.Name)
+		}
+		if err != nil {
+			return nil, zero, fmt.Errorf("db error: %w", err)
+		}
+		if c := findSkillPathClash(existingPaths, pth); c != nil {
+			return nil, zero, errors.New(c.errorWithExisting())
+		}
 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO skill_files (skill_id, path, content_text, content_blob, is_binary, size_bytes)

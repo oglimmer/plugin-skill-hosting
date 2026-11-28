@@ -24,7 +24,7 @@ type mcpUpdatePluginIn struct {
 	License     *string   `json:"license,omitempty" jsonschema:"SPDX license id, e.g. MIT"`
 	Keywords    *[]string `json:"keywords,omitempty" jsonschema:"search keywords (replaces the list)"`
 	Types       *string   `json:"types,omitempty" jsonschema:"a mod's type declarations file, a hook file like ./hooks/band/types.d.ts (declares its $.state); empty clears it. plugin.json names it only once that hook file is published"`
-	UserConfig  *string   `json:"userConfig,omitempty" jsonschema:"the whole userConfig object as JSON text (replaces it; \"{}\" removes every option). Each option: {\"type\": \"string|number|boolean|directory|file\", \"title\": \"...\", \"description\": \"...\", optional required, default, options (string choices), multiple, sensitive, min, max}. Hooks read a value as $CLAUDE_PLUGIN_OPTION_<KEY>, mod modules get it in their options, MCP servers/skills/agents use ${user_config.KEY}. A sensitive option cannot have a default."`
+	UserConfig  *string   `json:"userConfig,omitempty" jsonschema:"the whole userConfig object as JSON text (replaces it; \"{}\" removes every option). Each option: {\"type\": \"string|number|boolean|directory|file\", \"title\": \"...\", \"description\": \"...\", optional required, default, options (string choices; then a default among them or required: true), multiple, sensitive, min, max}. Hooks read a value as $CLAUDE_PLUGIN_OPTION_<KEY>, mod modules get it in their options, MCP servers/skills/agents use ${user_config.KEY}. A sensitive option cannot have a default. Texts must not contain control, invisible or bidi characters. An option still referenced by an MCP server url or hooks.json cannot be removed."`
 }
 
 func (a *App) addToolUpdatePlugin(s *mcp.Server) {

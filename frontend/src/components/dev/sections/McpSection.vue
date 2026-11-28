@@ -10,17 +10,17 @@ const tools = [
   { name: 'update_skill', desc: "Replace a skill's description and body. Bumps the plugin version.", mode: 'write' },
   { name: 'list_skill_files', desc: 'List supporting files attached to a skill (paths + sizes, no content).', mode: 'read' },
   { name: 'get_skill_file', desc: 'Read one supporting file. Binary files are returned as base64 (isBinary=true).', mode: 'read' },
-  { name: 'upsert_skill_file', desc: 'Write a supporting file under scripts/, references/, or assets/. Bumps the plugin patch version.', mode: 'write' },
+  { name: 'upsert_skill_file', desc: 'Write a supporting file at the skill root or in any folder (conventionally scripts/, references/, assets/). Bumps the plugin patch version.', mode: 'write' },
   { name: 'delete_skill_file', desc: 'Remove one supporting file from a skill. SKILL.md cannot be deleted. Bumps the plugin patch version.', mode: 'write' },
   { name: 'get_agent', desc: "Read a plugin agent (subagent): description, system prompt, model, tools and further frontmatter.", mode: 'read' },
   { name: 'create_agent', desc: 'Add a new agent to a plugin, published as agents/<name>.md. Claude Code exposes it as <plugin>:<name>. Bumps the plugin version.', mode: 'write' },
   { name: 'update_agent', desc: "Replace an agent's description and system prompt, and optionally its model, tools and further frontmatter. Bumps the plugin version.", mode: 'write' },
-  { name: 'create_mcp_server', desc: 'Add a remote MCP server (http or sse, https URL) to a plugin. Unless you are an admin it stays pending and reaches .mcp.json only after an admin approves it in the web UI.', mode: 'write' },
+  { name: 'create_mcp_server', desc: 'Add a remote MCP server (http or sse, https URL) to a plugin. Unless you are an admin it stays pending and reaches .mcp.json only after an admin approves it in the web UI. The url may use ${user_config.KEY} only for a declared setting.', mode: 'write' },
   { name: 'update_mcp_server', desc: "Replace an MCP server's url, and optionally its type and description. A non-admin's type/url change waits for admin approval; .mcp.json keeps the approved values meanwhile.", mode: 'write' },
   { name: 'delete_mcp_server', desc: 'Permanently remove an MCP server from a plugin (plugin owner, admin, or its creator). Bumps the plugin version.', mode: 'write' },
   { name: 'get_hooks', desc: "List a plugin's hook files (its hooks/ folder; hooks.json is the hook config) and whether they are published or wait for approval. userConfig ({status, approved, live}, JSON text) shows the plugin settings, which are reviewed with the hooks.", mode: 'read' },
   { name: 'get_hook_file', desc: 'Read one hook file: the live text, and the published text when it differs.', mode: 'read' },
-  { name: 'upsert_hook_file', desc: 'Create or replace a hook file (text only). Always pending, also for an admin: hooks are published only after an admin approves them in the web UI. A hook may only run and import files of hooks/ (${CLAUDE_PLUGIN_ROOT}/hooks/<file>, relative imports inside hooks/).', mode: 'write' },
+  { name: 'upsert_hook_file', desc: 'Create or replace a hook file (text only). Always pending, also for an admin: hooks are published only after an admin approves them in the web UI. A hook may only run and import files of hooks/ (${CLAUDE_PLUGIN_ROOT}/hooks/<file>, relative imports inside hooks/). Every ${user_config.KEY} in hooks.json must name a declared setting.', mode: 'write' },
   { name: 'delete_hook_file', desc: 'Remove a hook file. A published file stays in git until an admin approves the removal.', mode: 'write' },
 ]
 </script>
@@ -32,8 +32,9 @@ const tools = [
       <p class="section-lede">
         Speaks the
         <a href="https://modelcontextprotocol.io" target="_blank" rel="noopener">Model Context Protocol</a>
-        over Streamable HTTP at <code>/mcp</code>. Plugins are read-only here — nothing
-        can be deleted from this surface.
+        over Streamable HTTP at <code>/mcp</code>. Plugins, skills and agents cannot be
+        deleted from this surface; only a skill's supporting file, a hook file and a
+        remote MCP server entry can.
       </p>
     </header>
 

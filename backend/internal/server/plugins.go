@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 
@@ -193,9 +194,9 @@ func (a *App) bumpAndPersistPluginVersion(ctx context.Context, exec db.Exec, p *
 }
 
 // touchPluginUpdatedAt advances the plugin's updated_at without changing the
-// version. Used when a skill change happens that the version-bump rules
-// exempt (e.g. the very first skill added to a plugin) but the listing-sort
-// timestamp should still reflect the activity. exec may be a transaction.
+// version. Used when a change does not alter what git serves (a pending hook
+// edit, say) but the listing-sort timestamp should still reflect the
+// activity. exec may be a transaction.
 func (a *App) touchPluginUpdatedAt(ctx context.Context, exec db.Exec, pluginID string) error {
 	_, err := exec.ExecContext(ctx,
 		`UPDATE plugins SET updated_at = now() WHERE id = $1`, pluginID)
@@ -332,6 +333,11 @@ func (a *App) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, bad.msg)
 		return
 	}
+	var refErr *userConfigRefError
+	if errors.As(err, &refErr) {
+		writeErr(w, http.StatusConflict, refErr.msg)
+		return
+	}
 	if err != nil {
 		serverErr(w, r, err, "update plugin")
 		return
@@ -366,7 +372,8 @@ func (a *App) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) {
 
 // handleDeletePlugin soft-deletes the plugin: the row stays in the database but
 // the plugin is hidden from listings, the marketplace feed, and `git clone`
-// (the bare repo is wiped on disk and re-materialized on restore).
+// (the bare repo is moved out of the served directory and brought back, with
+// its history, on restore; see parkInternalRepo).
 func (a *App) handleDeletePlugin(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	p := a.loadActivePluginOrRespond(w, r)
@@ -384,14 +391,21 @@ func (a *App) handleDeletePlugin(w http.ResponseWriter, r *http.Request) {
 		serverErr(w, r, err, "db error")
 		return
 	}
-	a.removeRepo(p.Name)
+	a.removeRepo(p)
 	metrics.PluginMutationsTotal.WithLabelValues("delete", "success").Inc()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleRestorePlugin un-deletes a soft-deleted plugin owned by the caller and
-// re-materializes its git repo. Fails if another active plugin already uses
-// the same name (covered by the partial unique index).
+// re-materializes its git repo on top of the history parked at delete time
+// (unparkInternalRepo). Fails if another active plugin already uses the same
+// name (covered by the partial unique index); the parked history then stays
+// parked and the other plugin's repo is untouched.
+//
+// The restore bumps the patch version: a client that still has the plugin
+// installed holds the version it had at delete time, and only pulls the
+// restored state (and any change made while the plugin was gone) when the
+// version moves.
 func (a *App) handleRestorePlugin(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	name := chi.URLParam(r, "name")
@@ -412,12 +426,13 @@ func (a *App) handleRestorePlugin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "plugin is not deleted")
 		return
 	}
-	if _, err := a.DB.ExecContext(r.Context(), `
-		UPDATE plugins SET deleted_at = NULL, deleted_by = NULL, updated_at = now()
-		WHERE id = $1
-	`, p.ID); err != nil {
+	if err := a.undeletePlugin(r.Context(), p.ID); err != nil {
 		respondDBOrConflict(w, r, err, "an active plugin with that name already exists")
 		return
+	}
+	if _, err := a.unparkInternalRepo(r.Context(), p.ID, name); err != nil {
+		// The materialize below still publishes the plugin, in a new repo.
+		log.Printf("WARN: restore plugin %q: bring back its git history: %v", name, err)
 	}
 
 	restored, err := a.loadPluginByName(r.Context(), name)
@@ -431,6 +446,32 @@ func (a *App) handleRestorePlugin(w http.ResponseWriter, r *http.Request) {
 	}
 	metrics.PluginMutationsTotal.WithLabelValues("restore", "success").Inc()
 	writeJSON(w, http.StatusOK, restored)
+}
+
+// undeletePlugin clears the soft delete and bumps the patch version in one
+// transaction under the plugin row lock, reading the version after the lock
+// like the bumps in item_state.go.
+func (a *App) undeletePlugin(ctx context.Context, pluginID string) error {
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockPluginRow(ctx, tx, pluginID); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE plugins SET deleted_at = NULL, deleted_by = NULL, updated_at = now()
+		WHERE id = $1 AND deleted_at IS NOT NULL
+	`, pluginID)
+	if changed, err := rowsChanged(res, err); err != nil || !changed {
+		// Restored by a concurrent request meanwhile: nothing to bump.
+		return err
+	}
+	if err := a.bumpLockedPluginVersion(ctx, tx, pluginID, semver.BumpPatch); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // toMeta merges the request onto the plugin's current values: the newer,
@@ -474,8 +515,10 @@ func (e *badRequestError) Error() string { return e.msg }
 // which asks users for new settings, else patch. A userConfig change on a
 // plugin with published hooks is saved but not published: it waits for the
 // hooks review (hooks_user_config.go), so it bumps nothing now; the approve's
-// bump covers it. by is the caller, named in the admins' alert. Shared by
-// REST and MCP.
+// bump covers it. A userConfig change that removes an option still
+// referenced by an MCP server or hooks.json fails with *userConfigRefError
+// (a 409). by is the caller, named in the admins' alert. Shared by REST and
+// MCP.
 func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, by *User, merge func(cur *Plugin) pluginMeta) (*Plugin, error) {
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -501,6 +544,19 @@ func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, by *User, merge f
 	hookFiles, err := queryHookFiles(ctx, tx, cur.ID)
 	if err != nil {
 		return nil, err
+	}
+	if m.UserConfig != prev.UserConfig {
+		// An option still referenced as ${user_config.KEY} by an MCP server
+		// or hooks.json cannot go: Claude Code would drop that server or
+		// pass the literal text to the hook. MCP server writes take the
+		// plugin row lock too, so the list cannot change under this check.
+		servers, err := a.loadMCPServersForPlugin(ctx, cur.ID)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkRemovedUserConfigKeys(prev.UserConfig, m.UserConfig, userConfigUsesOf(servers, hookFiles)); err != nil {
+			return nil, err
+		}
 	}
 	kind, changed := a.metaBumpKind(cur, &m, hookFiles)
 	ucBefore := hooksUserConfigOf(cur)

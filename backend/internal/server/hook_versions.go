@@ -198,6 +198,14 @@ func (a *App) restoreHookVersion(ctx context.Context, plugin *Plugin, seq int, u
 	if err != nil {
 		return false, err
 	}
+	// The version may reference an option the settings have dropped since.
+	for _, f := range v.Files {
+		if f.Path == hooksConfigPath {
+			if err := checkHooksJSONUserConfigRefs(f.Content, uc.Live); err != nil {
+				return false, &hookLimitError{fmt.Sprintf("version %d: %v", seq, err)}
+			}
+		}
+	}
 	wasPending := hooksBundlePending(files, uc)
 	keep := map[string]bool{}
 	for _, f := range v.Files {

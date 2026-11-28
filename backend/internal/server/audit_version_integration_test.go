@@ -68,7 +68,7 @@ func TestStateChangesBumpVersion_Integration(t *testing.T) {
 	const md = "skills/demo/SKILL.md"
 
 	// A second skill first, so adds and deletes of "demo" are not the
-	// plugin's first skill (which the bump rules exempt).
+	// plugin's first skill (which bumps only the patch).
 	e.publishSkill("other", "other body")
 	e.publishSkill("demo", "version one")
 	v := e.dbVersion()

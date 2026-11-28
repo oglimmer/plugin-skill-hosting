@@ -5,6 +5,8 @@
 import { emptyRow, envName, userConfigTypes, type UserConfigRow } from '../userConfig'
 
 const rows = defineModel<UserConfigRow[]>({ required: true })
+// One message per row ('' = fine), shown on the row; see rowErrors.
+defineProps<{ errors?: string[] }>()
 
 function add() {
   rows.value = [...rows.value, emptyRow()]
@@ -59,9 +61,7 @@ function move(i: number, d: -1 | 1) {
 
       <div class="uc-checks">
         <label><input v-model="r.required" type="checkbox" /> required</label>
-        <label v-if="r.type === 'string' || r.type === 'directory' || r.type === 'file'">
-          <input v-model="r.sensitive" type="checkbox" /> secret
-        </label>
+        <label><input v-model="r.sensitive" type="checkbox" /> secret</label>
         <label v-if="r.type === 'string'"><input v-model="r.multiple" type="checkbox" /> list of values</label>
       </div>
 
@@ -80,7 +80,7 @@ function move(i: number, d: -1 | 1) {
             <input v-model="r.max" class="uc-input" inputmode="decimal" />
           </label>
         </template>
-        <label v-if="!r.sensitive || r.type === 'number' || r.type === 'boolean'" class="uc-field">
+        <label v-if="!r.sensitive" class="uc-field">
           <span class="uc-label">default{{ r.type === 'string' && r.multiple ? ' (one per line)' : '' }}</span>
           <select v-if="r.type === 'boolean'" v-model="r.defaultText" class="uc-input">
             <option value="">none</option>
@@ -98,6 +98,8 @@ function move(i: number, d: -1 | 1) {
         </label>
         <p v-else class="uc-hint uc-hint--inline">a secret has no default: it would be public in git.</p>
       </div>
+
+      <p v-if="errors?.[i]" class="uc-error" role="alert" :aria-label="`setting ${i + 1} problem`">{{ errors?.[i] }}</p>
 
       <div class="uc-actions">
         <button type="button" class="uc-btn" :disabled="i === 0" aria-label="move up" @click="move(i, -1)">↑</button>
@@ -177,6 +179,12 @@ function move(i: number, d: -1 | 1) {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--text-soft);
+}
+.uc-error {
+  margin: 10px 0 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--rust);
 }
 .uc-actions {
   display: flex;

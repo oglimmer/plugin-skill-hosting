@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -264,9 +265,11 @@ func writeAgentsToWorkTree(targetDir, prevDir string, agents []Agent) error {
 			continue
 		}
 		// Names are slug-validated on write; re-check here as defence in depth
-		// because the name becomes a file name.
+		// because the name becomes a file name. A bad stored name withdraws
+		// only this agent: it must not stop the rest of the plugin publishing.
 		if !slugRe.MatchString(ag.Name) {
-			return fmt.Errorf("agent %q has an invalid name", ag.Name)
+			log.Printf("WARN: agent %q withdrawn from git: invalid name", ag.Name)
+			continue
 		}
 		file := filepath.Join(dir, ag.Name+".md")
 		if ag.AuditPending {

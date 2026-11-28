@@ -128,6 +128,7 @@ func (a *App) addToolUpsertHookFile(s *mcp.Server) {
 			`({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/start.js\""}]}]}}); ` +
 			"other files are the scripts it runs (text only; a file starting with #! is published as executable). " +
 			"A hook may only run and import files of hooks/: every ${CLAUDE_PLUGIN_ROOT} must continue with /hooks/<file> (no ..), and a module's relative imports must stay inside hooks/. " +
+			"Every ${user_config.KEY} in hooks.json must name an option of the plugin's userConfig (add the setting first). " +
 			"The change stays pending, also for an admin caller: hooks are published only after an admin reviews and approves them in the web UI.",
 	}, instrumentMCP("upsert_hook_file", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpsertHookFileIn) (*mcp.CallToolResult, mcpStatusOut, error) {
 		var zero mcpStatusOut
@@ -148,8 +149,9 @@ func (a *App) addToolUpsertHookFile(s *mcp.Server) {
 		}
 		becamePending, err := a.upsertHookFile(ctx, p, pth, in.Content, user)
 		var limitErr *hookLimitError
-		if errors.As(err, &limitErr) {
-			return nil, zero, limitErr
+		var refErr *userConfigRefError
+		if errors.As(err, &limitErr) || errors.As(err, &refErr) {
+			return nil, zero, err
 		}
 		if err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)

@@ -34,7 +34,7 @@ type mcpCreateMCPServerIn struct {
 	Plugin      string `json:"plugin" jsonschema:"the plugin to add the MCP server to"`
 	Name        string `json:"name" jsonschema:"server name (3-64 chars, lowercase, [a-z0-9-]); the key in the plugin's .mcp.json"`
 	Type        string `json:"type,omitempty" jsonschema:"transport: http (default) or sse; only remote servers are supported"`
-	URL         string `json:"url" jsonschema:"absolute https:// URL of the remote MCP server (http:// only for localhost); no credentials"`
+	URL         string `json:"url" jsonschema:"absolute https:// URL of the remote MCP server (http:// only for localhost); no credentials. May use ${user_config.KEY} for an option the plugin's userConfig declares"`
 	Description string `json:"description,omitempty" jsonschema:"optional note shown in the web UI; not written to .mcp.json"`
 }
 
@@ -117,8 +117,9 @@ func (a *App) addToolCreateMCPServer(s *mcp.Server) {
 		// human act in the web UI.
 		published, err := a.insertMCPServer(ctx, p, f, user, false)
 		if err != nil {
-			if errors.Is(err, errMCPServerExists) {
-				return nil, zero, errMCPServerExists
+			var refErr *userConfigRefError
+			if errors.Is(err, errMCPServerExists) || errors.As(err, &refErr) {
+				return nil, zero, err
 			}
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
@@ -167,6 +168,10 @@ func (a *App) addToolUpdateMCPServer(s *mcp.Server) {
 			return nil, zero, err
 		}
 		published, err := a.updateMCPServerRow(ctx, p, existing, f, user, false) // never approves, see create
+		var refErr *userConfigRefError
+		if errors.As(err, &refErr) {
+			return nil, zero, err
+		}
 		if err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}

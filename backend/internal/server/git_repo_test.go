@@ -214,7 +214,9 @@ func TestCopyPublished(t *testing.T) {
 	}
 }
 
-func TestRemoveInternalRepo_RemovesBareAndWorkTree(t *testing.T) {
+// A soft delete stops serving the bare repo but keeps it, parked under the
+// plugin's id outside <DataDir>/repos; the work tree is removed.
+func TestParkInternalRepo_ParksBareRemovesWorkTree(t *testing.T) {
 	dir := t.TempDir()
 	a := &App{Cfg: config.Config{DataDir: dir}}
 	mustMkdir(t, a.repoPath("gone"))
@@ -222,14 +224,32 @@ func TestRemoveInternalRepo_RemovesBareAndWorkTree(t *testing.T) {
 	mustMkdir(t, filepath.Join(a.workPath("gone"), ".git"))
 	mustWrite(t, filepath.Join(a.workPath("gone"), "README.md"), "stale")
 
-	if err := a.removeInternalRepo("gone"); err != nil {
-		t.Fatalf("removeInternalRepo: %v", err)
+	const id = "0b5c2a8e-1f7e-4c55-9c39-9d1e3f8a6b21"
+	if err := a.parkInternalRepo(id, "gone"); err != nil {
+		t.Fatalf("parkInternalRepo: %v", err)
 	}
 	if _, err := os.Stat(a.repoPath("gone")); !os.IsNotExist(err) {
-		t.Errorf("bare repo should be removed, err=%v", err)
+		t.Errorf("bare repo should no longer be served, err=%v", err)
 	}
 	if _, err := os.Stat(a.workPath("gone")); !os.IsNotExist(err) {
 		t.Errorf("worktree should be removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(a.parkedRepoPath(id), "HEAD")); err != nil {
+		t.Errorf("bare repo should be parked: %v", err)
+	}
+	if rel, _ := filepath.Rel(filepath.Join(dir, "repos"), a.parkedRepoPath(id)); !strings.HasPrefix(rel, "..") {
+		t.Errorf("parked repo %s is inside the served directory", a.parkedRepoPath(id))
+	}
+
+	// An id that cannot name a directory is not parked, but the repo is still
+	// taken out of service.
+	mustMkdir(t, a.repoPath("odd"))
+	mustWrite(t, filepath.Join(a.repoPath("odd"), "HEAD"), "ref: refs/heads/main\n")
+	if err := a.parkInternalRepo("../escape", "odd"); err == nil {
+		t.Error("parking under a bad id should report an error")
+	}
+	if _, err := os.Stat(a.repoPath("odd")); !os.IsNotExist(err) {
+		t.Errorf("bare repo should be removed when it cannot be parked, err=%v", err)
 	}
 }
 

@@ -626,7 +626,8 @@ func hasPendingHook(files []HookFile) bool {
 }
 
 // upsertHookFile saves the live text of one file. p and content must already
-// be validated. It reports whether this write turned an approved (or empty)
+// be validated; a hooks.json that references an option the live userConfig
+// does not declare fails with *userConfigRefError (a 400). It reports whether this write turned an approved (or empty)
 // bundle into a pending one, so the caller alerts the admins once per review
 // instead of once per file.
 func (a *App) upsertHookFile(ctx context.Context, plugin *Plugin, p, content string, user *User) (bool, error) {
@@ -645,6 +646,13 @@ func (a *App) upsertHookFile(ctx context.Context, plugin *Plugin, p, content str
 	uc, err := loadHooksUserConfig(ctx, tx, plugin.ID)
 	if err != nil {
 		return false, err
+	}
+	if p == hooksConfigPath {
+		// Read under the row lock that updatePluginMeta takes too, so an
+		// option cannot be removed between this check and the commit.
+		if err := checkHooksJSONUserConfigRefs(content, uc.Live); err != nil {
+			return false, err
+		}
 	}
 	wasPending := hooksBundlePending(files, uc)
 
@@ -774,6 +782,15 @@ func (a *App) approveHooks(ctx context.Context, plugin *Plugin, digest string, u
 	}
 	if missing := missingHookModules(files); len(missing) > 0 {
 		return fmt.Errorf("%w: hooks/%s", errHooksModuleMissing, strings.Join(missing, ", hooks/"))
+	}
+	// The approve publishes the live userConfig with the files, so the
+	// references of the live hooks.json must be declared in it.
+	for _, f := range files {
+		if f.Path == hooksConfigPath && f.Content != nil {
+			if err := checkHooksJSONUserConfigRefs(*f.Content, uc.Live); err != nil {
+				return err
+			}
+		}
 	}
 	// A bundle saved before the outside-hooks/ rule existed must be fixed
 	// before it can be published again (hook_refs.go).
@@ -1000,8 +1017,9 @@ func (a *App) handleUpsertHookFile(w http.ResponseWriter, r *http.Request) {
 	}
 	becamePending, err := a.upsertHookFile(r.Context(), p, pth, *req.Content, user)
 	var limitErr *hookLimitError
-	if errors.As(err, &limitErr) {
-		writeErr(w, http.StatusBadRequest, limitErr.Error())
+	var refErr *userConfigRefError
+	if errors.As(err, &limitErr) || errors.As(err, &refErr) {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {
@@ -1058,8 +1076,9 @@ func (a *App) handleApproveHooks(w http.ResponseWriter, r *http.Request) {
 	err := a.approveHooks(r.Context(), p, req.Digest, user, req.Override)
 	var block *hooksAuditBlock
 	var refBlock *hooksRefBlock
+	var ucRefErr *userConfigRefError
 	if errors.Is(err, errHooksStale) || errors.Is(err, errHooksNothingPending) || errors.Is(err, errHooksModuleMissing) ||
-		errors.As(err, &block) || errors.As(err, &refBlock) {
+		errors.As(err, &block) || errors.As(err, &refBlock) || errors.As(err, &ucRefErr) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}

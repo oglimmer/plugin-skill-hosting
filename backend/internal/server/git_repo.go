@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sosedoff/gitkit"
@@ -122,6 +123,11 @@ func (a *App) ensureBareRepo(ctx context.Context, name string) error {
 	if _, err := runGit(ctx, "", "init", "--bare", "-b", "main", bare); err != nil {
 		return err
 	}
+	return configureBareRepo(ctx, bare)
+}
+
+// configureBareRepo sets the config every served bare repo carries.
+func configureBareRepo(ctx context.Context, bare string) error {
 	if _, err := runGit(ctx, bare, "config", "http.receivepack", "false"); err != nil {
 		return err
 	}
@@ -280,28 +286,122 @@ func (a *App) pluginMaterializeLock(name string) *sync.Mutex {
 	return v.(*sync.Mutex)
 }
 
-func (a *App) removeRepo(name string) {
-	if err := a.removeInternalRepo(name); err != nil {
-		log.Printf("WARN: remove internal git repo %q: %v", name, err)
+// parkedRepoPath is where a soft-deleted plugin's bare repo waits for a
+// restore. It is keyed by the plugin's id, not its name: a new plugin may take
+// the name meanwhile, and the parked history belongs to the deleted one. The
+// directory is a sibling of <DataDir>/repos, so the /git handler, which only
+// serves repos directly under <DataDir>/repos (gitReadOnlyFilter), can never
+// reach it.
+func (a *App) parkedRepoPath(pluginID string) string {
+	return filepath.Join(a.Cfg.DataDir, "repos-deleted", pluginID+".git")
+}
+
+// parkableIDRe keeps a plugin id usable as one path segment. Ids are database
+// UUIDs; anything else is not parked.
+var parkableIDRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+// removeRepo takes a soft-deleted plugin off every git surface: the internal
+// repo is parked (parkInternalRepo) and the plugin is removed from the
+// external mirror.
+func (a *App) removeRepo(p *Plugin) {
+	if err := a.parkInternalRepo(p.ID, p.Name); err != nil {
+		log.Printf("WARN: remove internal git repo %q: %v", p.Name, err)
 	}
-	if err := a.syncExternalDeletePlugin(context.Background(), name); err != nil {
-		log.Printf("WARN: external git delete %q: %v", name, err)
+	if err := a.syncExternalDeletePlugin(context.Background(), p.Name); err != nil {
+		log.Printf("WARN: external git delete %q: %v", p.Name, err)
 	}
 }
 
-func (a *App) removeInternalRepo(name string) error {
+// parkInternalRepo stops serving a soft-deleted plugin's repo but keeps its
+// history: the bare repo moves to parkedRepoPath, and a restore moves it back
+// (unparkInternalRepo), so the restored state is a fast-forward of what
+// clients already cloned. Wiping it instead made the restore start a new root
+// commit, and every existing clone then failed to pull. The work tree is
+// removed; it is re-seeded from the bare repo on the next materialize.
+//
+// Whatever cannot be parked is removed, as before: a soft-deleted plugin must
+// not stay cloneable.
+func (a *App) parkInternalRepo(pluginID, name string) error {
 	mu := a.pluginMaterializeLock(name)
 	mu.Lock()
 	defer mu.Unlock()
 
 	var errs []error
-	if err := os.RemoveAll(a.repoPath(name)); err != nil {
+	bare := a.repoPath(name)
+	if _, err := os.Stat(filepath.Join(bare, "HEAD")); err == nil {
+		if err := a.moveBareRepoAside(bare, pluginID); err != nil {
+			log.Printf("WARN: plugin %q: could not keep its git history for a restore: %v", name, err)
+			errs = append(errs, err)
+		}
+	}
+	if err := os.RemoveAll(bare); err != nil {
 		errs = append(errs, err)
 	}
 	if err := os.RemoveAll(a.workPath(name)); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+func (a *App) moveBareRepoAside(bare, pluginID string) error {
+	if !parkableIDRe.MatchString(pluginID) {
+		return fmt.Errorf("plugin id %q cannot name a directory", pluginID)
+	}
+	dst := a.parkedRepoPath(pluginID)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	// An older parked copy of the same plugin is superseded: the repo being
+	// parked now is what clients saw last.
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Rename(bare, dst)
+}
+
+// unparkInternalRepo moves a restored plugin's parked repo back to
+// <DataDir>/repos/<name>.git, so the restore's materialize commits on top of
+// the old history. It reports whether it did. Nothing parked (a delete from
+// before parking existed, or a data dir that does not persist) is no error:
+// the materialize then starts a new repo, as restores always did. A repo that
+// already exists under the name is never overwritten; the parked history then
+// stays where it is and the restore goes on without it.
+func (a *App) unparkInternalRepo(ctx context.Context, pluginID, name string) (bool, error) {
+	if !parkableIDRe.MatchString(pluginID) {
+		return false, nil
+	}
+	mu := a.pluginMaterializeLock(name)
+	mu.Lock()
+	defer mu.Unlock()
+
+	parked := a.parkedRepoPath(pluginID)
+	if _, err := os.Stat(filepath.Join(parked, "HEAD")); err != nil {
+		return false, nil
+	}
+	bare := a.repoPath(name)
+	if _, err := os.Stat(filepath.Join(bare, "HEAD")); err == nil {
+		log.Printf("WARN: restore plugin %q: a git repo already exists under that name; "+
+			"its parked history stays at %s and the restore continues without it", name, parked)
+		return false, nil
+	}
+	// No HEAD: at most a leftover of a half-created repo, nothing published.
+	if err := os.RemoveAll(bare); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		return false, err
+	}
+	if err := os.Rename(parked, bare); err != nil {
+		return false, err
+	}
+	// A work tree left under the name would be reset onto the restored tip
+	// anyway; removing it makes the next materialize start from that tip.
+	if err := os.RemoveAll(a.workPath(name)); err != nil {
+		return true, err
+	}
+	// Same config as every other served repo, also for one parked before a
+	// setting was added (hardenExistingBareRepos only sees <DataDir>/repos).
+	return true, configureBareRepo(ctx, bare)
 }
 
 func (a *App) materializePlugin(ctx context.Context, p *Plugin) error {
@@ -481,6 +581,12 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 				continue
 			}
 			s.ExtraFrontmatter = extra
+			// Names are slug-validated on write; the name becomes a folder, so
+			// a bad stored one withdraws only this skill.
+			if !slugRe.MatchString(s.Name) {
+				log.Printf("WARN: plugin %q skill %q withdrawn from git: invalid name", p.Name, s.Name)
+				continue
+			}
 			dir := filepath.Join(skillsRoot, s.Name)
 			if s.AuditPending {
 				if prevDir != "" {
@@ -501,10 +607,8 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 			if err != nil {
 				return err
 			}
-			for _, f := range files {
-				if err := writeSkillFileToWorkTree(dir, f); err != nil {
-					return err
-				}
+			if err := writeSkillFilesToWorkTree(p.Name, s.Name, dir, files); err != nil {
+				return err
 			}
 		}
 	}
@@ -602,6 +706,52 @@ func copyPublishedFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0o644)
 }
 
+// writeSkillFilesToWorkTree writes a skill's supporting files under skillDir.
+// A problem with the stored content of one file (a path that fails today's
+// rules, a file and a folder on the same path, undecodable content) skips that
+// file with a WARN instead of failing the render: one bad row must never stop
+// the whole plugin from publishing, which would freeze every later edit, lock
+// and withdraw of it. Errors of the work tree itself (disk full, permissions)
+// still fail the render.
+func writeSkillFilesToWorkTree(pluginName, skillName, skillDir string, files []SkillFile) error {
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.Path
+	}
+	skips := skillFileRenderSkips(paths)
+	for _, f := range files {
+		if other, ok := skips[f.Path]; ok {
+			log.Printf("WARN: plugin %q skill %q: file %q not published: it conflicts with %q (%s)",
+				pluginName, skillName, f.Path, other, skillPathFileFolderReason)
+			continue
+		}
+		if _, err := validateSkillFilePath(f.Path); err != nil {
+			log.Printf("WARN: plugin %q skill %q: file %q not published: %v", pluginName, skillName, f.Path, err)
+			continue
+		}
+		err := writeSkillFileToWorkTree(skillDir, f)
+		var bad *skillFileContentError
+		switch {
+		case err == nil:
+		case errors.As(err, &bad):
+			log.Printf("WARN: plugin %q skill %q: file %q not published: %v", pluginName, skillName, f.Path, err)
+		case errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EISDIR):
+			// The up-front check covers every clash of stored paths; this is
+			// the last line should the tree still disagree with one path.
+			log.Printf("WARN: plugin %q skill %q: file %q not published: %v", pluginName, skillName, f.Path, err)
+		default:
+			return err
+		}
+	}
+	return nil
+}
+
+// skillFileContentError is a stored file whose content cannot be published.
+type skillFileContentError struct{ err error }
+
+func (e *skillFileContentError) Error() string { return e.err.Error() }
+func (e *skillFileContentError) Unwrap() error { return e.err }
+
 // writeSkillFileToWorkTree decodes a SkillFile (text or base64-binary) and
 // writes it under skillDir at its relative path, creating intermediate dirs
 // as needed. Path safety has already been enforced at upload time, but we
@@ -609,18 +759,18 @@ func copyPublishedFile(src, dst string) error {
 func writeSkillFileToWorkTree(skillDir string, f SkillFile) error {
 	rel := filepath.FromSlash(f.Path)
 	full := filepath.Join(skillDir, rel)
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return err
-	}
 	var data []byte
 	if f.IsBinary {
 		decoded, err := base64.StdEncoding.DecodeString(f.Content)
 		if err != nil {
-			return fmt.Errorf("decode %s: %w", f.Path, err)
+			return &skillFileContentError{fmt.Errorf("decode %s: %w", f.Path, err)}
 		}
 		data = decoded
 	} else {
 		data = []byte(f.Content)
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return err
 	}
 	return os.WriteFile(full, data, 0o644)
 }

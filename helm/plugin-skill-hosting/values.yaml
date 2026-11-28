@@ -256,9 +256,15 @@ ingress:
   className: ""
   annotations:
     cert-manager.io/cluster-issuer: "oglimmer-com-dns"
-    # Git smart-HTTP needs request body buffering off and a generous body size
-    # for pushes; the nginx ingress defaults are fine for clones.
-    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    # Body size applies to every path on this Ingress (annotations are
+    # host-wide), so it must cover the largest request the backend accepts:
+    # a skill zip import on /api (110 MB) -> 120m. MCP file uploads (~14 MB as
+    # base64) and git clones (small; the backend refuses pushes) fit easily.
+    # Request buffering off streams bodies straight to the backend.
+    # Note: ingress-nginx sets X-Real-IP itself, but clearing a client-sent
+    # True-Client-IP needs a configuration-snippet annotation (or the
+    # controller-wide proxy-set-headers ConfigMap), so it is not done here.
+    nginx.ingress.kubernetes.io/proxy-body-size: "120m"
     nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
     # MCP Streamable HTTP keeps a long-lived GET stream open for SSE; turn off
     # response buffering and raise the read/send timeouts so events flow
