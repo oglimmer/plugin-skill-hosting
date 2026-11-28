@@ -128,7 +128,54 @@ func (a *App) ensureBareRepo(ctx context.Context, name string) error {
 	if _, err := runGit(ctx, bare, "config", "http.uploadpack", "true"); err != nil {
 		return err
 	}
+	return hardenBareRepo(ctx, bare)
+}
+
+// bareRepoHardening is the receive-side config every served bare repo
+// carries. The HTTP handler already refuses every push, so this is defence in
+// depth: should a push ever reach a repo by some other route, it still cannot
+// rewrite or delete published history. The server's own publish is a plain
+// fast-forward of main and never deletes a ref, so it is unaffected.
+var bareRepoHardening = [][2]string{
+	{"receive.denyNonFastForwards", "true"},
+	{"receive.denyDeletes", "true"},
+}
+
+func hardenBareRepo(ctx context.Context, bare string) error {
+	for _, kv := range bareRepoHardening {
+		if _, err := runGit(ctx, bare, "config", kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// hardenExistingBareRepos applies bareRepoHardening to every bare repo already
+// under <DataDir>/repos. ensureBareRepo only configures repos it creates, so
+// repos created before the hardening existed would otherwise never get it.
+// Running once at startup keeps the per-publish path free of extra git calls;
+// setting a config value is idempotent, so repeating it is harmless.
+func (a *App) hardenExistingBareRepos(ctx context.Context) {
+	reposDir := filepath.Join(a.Cfg.DataDir, "repos")
+	entries, err := os.ReadDir(reposDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("harden bare repos: %v", err)
+		}
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasSuffix(e.Name(), ".git") {
+			continue
+		}
+		bare := filepath.Join(reposDir, e.Name())
+		if _, err := os.Stat(filepath.Join(bare, "HEAD")); err != nil {
+			continue
+		}
+		if err := hardenBareRepo(ctx, bare); err != nil {
+			log.Printf("harden bare repo %s: %v", e.Name(), err)
+		}
+	}
 }
 
 // ensureWorkTree makes sure a plugin has a work tree wired to its bare repo
@@ -615,7 +662,48 @@ func (a *App) gitHandler() http.Handler {
 	if err := service.Setup(); err != nil {
 		panic(fmt.Sprintf("gitkit setup: %v", err))
 	}
-	return http.StripPrefix("/git", service)
+	a.hardenExistingBareRepos(context.Background())
+	return http.StripPrefix("/git", gitReadOnlyFilter(service))
+}
+
+// gitInfoRefsRe and gitUploadPackRe are the only two paths a clone or fetch
+// over git smart HTTP needs (protocol v0 and v2 alike; v2 only adds a
+// Git-Protocol header). The repo name follows the plugin slug rule, so the
+// patterns admit no "/", ".", "%" or empty segment and nothing can point
+// outside <DataDir>/repos.
+var (
+	gitInfoRefsRe   = regexp.MustCompile(`^/[a-z0-9][a-z0-9-]{1,62}[a-z0-9]\.git/info/refs$`)
+	gitUploadPackRe = regexp.MustCompile(`^/[a-z0-9][a-z0-9-]{1,62}[a-z0-9]\.git/git-upload-pack$`)
+)
+
+// gitReadOnlyFilter lets only clone/fetch requests reach gitkit. gitkit runs
+// git receive-pack itself for POST .../git-receive-pack and advertises it on
+// info/refs, ignoring http.receivepack (only git http-backend honours that),
+// and it joins the URL path onto its repo dir without cleaning it. So the
+// allowlist here is what keeps the served repos read-only and confined to
+// <DataDir>/repos. Both the decoded and the escaped path must match, so an
+// encoded "..", "/" or other escape is refused rather than decoded later.
+func gitReadOnlyFilter(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, raw := r.URL.Path, r.URL.EscapedPath()
+		allowed := false
+		switch r.Method {
+		case http.MethodGet:
+			allowed = gitInfoRefsRe.MatchString(p) && p == raw &&
+				r.URL.RawQuery == "service=git-upload-pack"
+		case http.MethodPost:
+			allowed = gitUploadPackRe.MatchString(p) && p == raw && r.URL.RawQuery == ""
+		}
+		if allowed {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.Contains(raw, "receive-pack") || strings.Contains(r.URL.RawQuery, "receive-pack") {
+			http.Error(w, "push is not supported; this repository is read-only", http.StatusForbidden)
+			return
+		}
+		http.Error(w, "forbidden", http.StatusForbidden)
+	})
 }
 
 // manifestOf builds the plugin.json a plugin publishes. hookFiles are its hook

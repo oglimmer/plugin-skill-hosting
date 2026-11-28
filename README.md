@@ -26,7 +26,7 @@ When a Claude Code user adds a marketplace, two things happen:
    - `.mcp.json` — the plugin's remote MCP servers (only when it has any); Claude Code configures them when the plugin is installed
    - `README.md`
 
-The backend keeps Postgres as the source of truth. Whenever you create, edit, or delete a plugin/skill via the API (or via MCP), it **materialises** the plugin into a working tree (seeded from the existing bare history when present), commits, and fast-forward pushes to a bare repo on disk under `/data/repos/<plugin>.git`. That bare repo is served via git smart HTTP using [`gitkit`](https://github.com/sosedoff/gitkit), which wraps `git http-backend`.
+The backend keeps Postgres as the source of truth. Whenever you create, edit, or delete a plugin/skill via the API (or via MCP), it **materialises** the plugin into a working tree (seeded from the existing bare history when present), commits, and fast-forward pushes to a bare repo on disk under `/data/repos/<plugin>.git`. That bare repo is served via git smart HTTP using [`gitkit`](https://github.com/sosedoff/gitkit). The backend only lets clone/fetch requests through to it (`info/refs?service=git-upload-pack` and `git-upload-pack`); every push and any other git path is refused with 403.
 
 Independently, **`/mcp`** exposes a Model Context Protocol server (Streamable HTTP transport) bound to the same per-user token. Tools cover read-only access to plugins and full create/update access to skills and their supporting files — every write goes through the same materialise-and-commit pipeline, so MCP edits show up in the git repo and the marketplace immediately. See [§MCP server](#mcp-server) below.
 
@@ -447,7 +447,7 @@ Token-gated (Bearer JWT or API token; HTTP Basic with token as password is also 
 
 *Marketplace + git*
 - `GET /marketplace.json` — the marketplace document. URLs inside embed the requesting user's token as Basic-Auth credentials so subsequent `git clone` works.
-- `GET /git/<plugin>.git/...` — git smart HTTP (clone-only). On unauthenticated requests responds with `WWW-Authenticate: Basic` so `git clone` prompts.
+- `GET /git/<plugin>.git/info/refs?service=git-upload-pack`, `POST /git/<plugin>.git/git-upload-pack` — git smart HTTP (clone-only; push and all other paths get 403). On unauthenticated requests responds with `WWW-Authenticate: Basic` so `git clone` prompts.
 - `POST/GET/DELETE /mcp` — Streamable HTTP MCP server. See [§MCP server](#mcp-server) for tools and config.
 
 *User*
