@@ -28,6 +28,7 @@ type createPluginReq struct {
 	License     string          `json:"license"`
 	Keywords    []string        `json:"keywords"`
 	UserConfig  json.RawMessage `json:"userConfig"`
+	Types       string          `json:"types"`
 }
 
 // updatePluginReq: description, author name/email, homepage and license are
@@ -43,13 +44,14 @@ type updatePluginReq struct {
 	AuthorURL   *string         `json:"authorUrl"`
 	Keywords    *[]string       `json:"keywords"`
 	UserConfig  json.RawMessage `json:"userConfig"`
+	Types       *string         `json:"types"`
 }
 
 // pluginSelectColumns lists every column queryPlugins expects, including the
 // deleted-by user join used by the restore UI.
 const pluginSelectColumns = `p.id, p.owner_id, u.username, p.name, p.description, p.version,
 		       p.author_name, p.author_email, p.homepage, p.license,
-		       p.display_name, p.author_url, p.keywords, p.user_config,
+		       p.display_name, p.author_url, p.keywords, p.user_config, p.types_path,
 		       p.created_at, p.updated_at,
 		       p.deleted_at, p.deleted_by, du.username`
 
@@ -75,7 +77,7 @@ func (a *App) queryPlugins(ctx context.Context, where string, args ...interface{
 		var keywords, userConfig string
 		if err := rows.Scan(&p.ID, &p.OwnerID, &p.OwnerName, &p.Name, &p.Description, &p.Version,
 			&p.AuthorName, &p.AuthorEmail, &p.Homepage, &p.License,
-			&p.DisplayName, &p.AuthorURL, &keywords, &userConfig,
+			&p.DisplayName, &p.AuthorURL, &keywords, &userConfig, &p.TypesPath,
 			&p.CreatedAt, &p.UpdatedAt,
 			&deletedAt, &deletedBy, &deletedByName); err != nil {
 			return nil, err
@@ -261,6 +263,7 @@ func (a *App) handleCreatePlugin(w http.ResponseWriter, r *http.Request) {
 		License:     req.License,
 		Keywords:    req.Keywords,
 		UserConfig:  string(req.UserConfig),
+		TypesPath:   req.Types,
 	}
 	if err := validatePluginMeta(&meta); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -276,10 +279,10 @@ func (a *App) handleCreatePlugin(w http.ResponseWriter, r *http.Request) {
 	var id string
 	err = a.DB.QueryRowContext(r.Context(), `
 		INSERT INTO plugins (owner_id, name, description, version, author_name, author_email, homepage, license,
-		                     display_name, author_url, keywords, user_config)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id
+		                     display_name, author_url, keywords, user_config, types_path)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id
 	`, user.ID, req.Name, meta.Description, version, meta.AuthorName, meta.AuthorEmail, meta.Homepage, meta.License,
-		meta.DisplayName, meta.AuthorURL, keywordsJSON(meta.Keywords), meta.UserConfig).Scan(&id)
+		meta.DisplayName, meta.AuthorURL, keywordsJSON(meta.Keywords), meta.UserConfig, meta.TypesPath).Scan(&id)
 	if err != nil {
 		respondDBOrConflict(w, r, err, "plugin name already taken")
 		return
@@ -435,6 +438,10 @@ func (req updatePluginReq) toMeta(p *Plugin) pluginMeta {
 		License:     req.License,
 		Keywords:    p.Keywords,
 		UserConfig:  string(p.UserConfig),
+		TypesPath:   p.TypesPath,
+	}
+	if req.Types != nil {
+		m.TypesPath = *req.Types
 	}
 	if req.DisplayName != nil {
 		m.DisplayName = *req.DisplayName
@@ -480,10 +487,11 @@ func (a *App) updatePluginMeta(ctx context.Context, p *Plugin, m pluginMeta) (*P
 		       author_name = $2, author_email = $3,
 		       homepage = $4, license = $5,
 		       display_name = $6, author_url = $7, keywords = $8, user_config = $9,
+		       types_path = $10,
 		       updated_at = now()
-		 WHERE id = $10
+		 WHERE id = $11
 	`, m.Description, m.AuthorName, m.AuthorEmail, m.Homepage, m.License,
-		m.DisplayName, m.AuthorURL, keywordsJSON(m.Keywords), m.UserConfig, p.ID); err != nil {
+		m.DisplayName, m.AuthorURL, keywordsJSON(m.Keywords), m.UserConfig, m.TypesPath, p.ID); err != nil {
 		return nil, err
 	}
 	if changed {
@@ -512,7 +520,7 @@ func metaBumpKind(p *Plugin, m *pluginMeta) (semver.BumpKind, bool) {
 	}
 	same := m.Description == p.Description && m.DisplayName == p.DisplayName &&
 		m.AuthorName == p.AuthorName && m.AuthorEmail == p.AuthorEmail && m.AuthorURL == p.AuthorURL &&
-		m.Homepage == p.Homepage && m.License == p.License &&
+		m.Homepage == p.Homepage && m.License == p.License && m.TypesPath == p.TypesPath &&
 		keywordsJSON(m.Keywords) == keywordsJSON(p.Keywords)
 	return semver.BumpPatch, !same
 }

@@ -42,6 +42,9 @@ export interface Plugin {
   // The manifest's userConfig: the settings Claude Code asks the user for
   // when they enable the plugin, in the order it asks. {} when none.
   userConfig: UserConfig
+  // A mod's type declarations: a hook file such as './hooks/band/types.d.ts'
+  // ('' when unset). plugin.json names it only once that file is published.
+  types: string
   createdAt: string
   updatedAt: string
   deletedAt?: string

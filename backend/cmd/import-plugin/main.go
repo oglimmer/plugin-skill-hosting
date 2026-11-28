@@ -38,6 +38,8 @@ type pluginManifest struct {
 	// Hooks is the optional "hooks" field: a path, a list of paths, or an
 	// inline hooks config.
 	Hooks json.RawMessage `json:"hooks"`
+	// Types is a mod's .d.ts declarations; kept when it is under hooks/.
+	Types string `json:"types"`
 
 	// keys are all top-level keys of plugin.json, for the warnings about
 	// what the marketplace does not import.
@@ -61,6 +63,7 @@ type createPluginReq struct {
 	License     string          `json:"license,omitempty"`
 	Keywords    []string        `json:"keywords,omitempty"`
 	UserConfig  json.RawMessage `json:"userConfig,omitempty"`
+	Types       string          `json:"types,omitempty"`
 }
 
 func main() {
@@ -119,6 +122,13 @@ func run(baseURL, token, pluginDir string, hooksOnly bool) error {
 		req.AuthorURL = manifest.Author.URL
 	}
 
+	if t := strings.TrimSpace(manifest.Types); t != "" {
+		if strings.HasPrefix(t, "./hooks/") && strings.HasSuffix(t, ".d.ts") && !strings.Contains(t, "..") {
+			req.Types = t
+		} else {
+			fmt.Printf("Warning: plugin.json \"types\" %q is not imported: it must be a .d.ts file under hooks/\n", t)
+		}
+	}
 	for _, w := range unsupportedWarnings(manifest, pluginDir) {
 		fmt.Printf("Warning: %s\n", w)
 	}
@@ -188,7 +198,6 @@ func unsupportedWarnings(m *pluginManifest, pluginDir string) []string {
 		"experimental": "experimental components (themes, monitors, evals)",
 		"dependencies": "plugin dependencies",
 		"engines":      "the Claude Code version range",
-		"types":        "the mod type declarations file (only used for type checking)",
 		"skills":       "extra skill folders (only skills/ is imported)",
 	}
 	keys := make([]string, 0, len(notImported))

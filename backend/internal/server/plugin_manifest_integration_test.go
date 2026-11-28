@@ -145,6 +145,18 @@ func TestHooksModule_Integration(t *testing.T) {
 	if rec, _ := e.put(admin, "band/register.tsx", "export const register = (on, options) => {}\n"); rec.Code != http.StatusOK {
 		t.Fatalf("put module status = %d; body=%s", rec.Code, readBody(rec))
 	}
+	if rec, _ := e.put(admin, "band/types.d.ts", "export type Band = {}\n"); rec.Code != http.StatusOK {
+		t.Fatalf("put types status = %d; body=%s", rec.Code, readBody(rec))
+	}
+	rec = httptest.NewRecorder()
+	app.handleUpdatePlugin(rec, authedReq(http.MethodPut, "/api/plugins/mod-plugin",
+		`{"description":"holds hooks","types":"./hooks/band/types.d.ts"}`, admin, "name", "mod-plugin"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("set types status = %d; body=%s", rec.Code, readBody(rec))
+	}
+	if out, _ := e.gitShow(".claude-plugin/plugin.json"); strings.Contains(out, `"types"`) {
+		t.Errorf("plugin.json names a types file that is not published yet:\n%s", out)
+	}
 	h = e.get(admin)
 	if len(h.MissingModules) != 0 || len(h.Modules) != 1 {
 		t.Fatalf("modules = %v, missing = %v", h.Modules, h.MissingModules)
@@ -157,5 +169,8 @@ func TestHooksModule_Integration(t *testing.T) {
 	}
 	if _, ok := e.gitShow("hooks/band/register.tsx"); !ok {
 		t.Error("module not in git")
+	}
+	if out, _ := e.gitShow(".claude-plugin/plugin.json"); !strings.Contains(out, `"types": "./hooks/band/types.d.ts"`) {
+		t.Errorf("plugin.json misses the published types file:\n%s", out)
 	}
 }

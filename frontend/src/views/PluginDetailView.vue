@@ -97,6 +97,7 @@ const editForm = ref({
   license: '',
   // Comma-separated in the form; a list in the API.
   keywords: '',
+  types: '',
 })
 const editUserConfig = ref<UserConfigRow[]>([])
 const userConfigEntries = computed(() => Object.entries(plugin.value?.userConfig ?? {}))
@@ -430,6 +431,7 @@ function startEdit() {
     homepage: plugin.value.homepage ?? '',
     license: plugin.value.license ?? '',
     keywords: (plugin.value.keywords ?? []).join(', '),
+    types: plugin.value.types ?? '',
   }
   editUserConfig.value = toRows(plugin.value.userConfig)
   editError.value = ''
@@ -1059,6 +1061,10 @@ watch(() => route.query.tab, (tab) => {
             <dt>license</dt>
             <dd>{{ plugin.license }}</dd>
           </template>
+          <template v-if="plugin.types">
+            <dt>mod types</dt>
+            <dd><code>{{ plugin.types }}</code></dd>
+          </template>
           <template v-if="plugin.keywords?.length">
             <dt>keywords</dt>
             <dd>{{ plugin.keywords.join(', ') }}</dd>
@@ -1128,6 +1134,15 @@ watch(() => route.query.tab, (tab) => {
             <label class="pd-field__label" for="pd-keywords">keywords</label>
             <input id="pd-keywords" v-model="editForm.keywords" class="pd-field__input" placeholder="yagni, refactoring" />
             <p class="pd-field__hint">comma-separated, up to 20.</p>
+          </div>
+
+          <div class="pd-field">
+            <label class="pd-field__label" for="pd-types">mod types (optional)</label>
+            <input id="pd-types" v-model="editForm.types" class="pd-field__input" placeholder="./hooks/band/types.d.ts" spellcheck="false" />
+            <p class="pd-field__hint">
+              for a mod: the <code>.d.ts</code> hook file that declares its <code>$.state</code>. claude code's validator
+              refuses a mod whose state is not declared. plugin.json names it once the file is published.
+            </p>
           </div>
 
           <div class="pd-field">

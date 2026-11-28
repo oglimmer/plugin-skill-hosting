@@ -84,6 +84,9 @@ var migration0023 string
 //go:embed migrations/0024_plugin_manifest_fields.sql
 var migration0024 string
 
+//go:embed migrations/0025_plugin_types_path.sql
+var migration0025 string
+
 // Open opens the application's *sql.DB through pgx's database/sql adapter and
 // configures it for use behind a transaction-pool PgBouncer (the deployment in
 // front of OVH Managed PG, and the common HA layout in general).
@@ -202,6 +205,9 @@ func Migrate(db *sql.DB) error {
 	}
 	if _, err := db.Exec(migration0024); err != nil {
 		return fmt.Errorf("0024_plugin_manifest_fields: %w", err)
+	}
+	if _, err := db.Exec(migration0025); err != nil {
+		return fmt.Errorf("0025_plugin_types_path: %w", err)
 	}
 	return nil
 }

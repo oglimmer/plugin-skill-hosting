@@ -168,3 +168,33 @@ func TestManifestAuthorNeedsName(t *testing.T) {
 		t.Errorf("author = %s", b)
 	}
 }
+
+func TestNormalizeTypesPath(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                          "",
+		" ./hooks/band/types.d.ts ": "./hooks/band/types.d.ts",
+	} {
+		if got, err := normalizeTypesPath(in); err != nil || got != want {
+			t.Errorf("normalizeTypesPath(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"types/index.d.ts", "./types/index.d.ts", "./hooks/x.ts", "./hooks/../x.d.ts", "./hooks//x.d.ts"} {
+		if _, err := normalizeTypesPath(bad); err == nil {
+			t.Errorf("normalizeTypesPath(%q) accepted", bad)
+		}
+	}
+}
+
+func TestPublishedTypesPath(t *testing.T) {
+	files := []HookFile{{Path: "band/types.d.ts", Content: strp("x")}}
+	if got := publishedTypesPath("./hooks/band/types.d.ts", files); got != "" {
+		t.Errorf("unapproved file named in plugin.json: %q", got)
+	}
+	files[0].approved = strp("x")
+	if got := publishedTypesPath("./hooks/band/types.d.ts", files); got != "./hooks/band/types.d.ts" {
+		t.Errorf("approved file left out: %q", got)
+	}
+	if got := publishedTypesPath("", files); got != "" {
+		t.Errorf("unset types rendered: %q", got)
+	}
+}

@@ -5,12 +5,15 @@ plugins as they are. Spec: https://code.claude.com/docs/en/plugins-reference
 
 ## Next steps (ponytail band)
 
-- [ ] Release and deploy the mod + userConfig support (`./oglimmer.sh release --bump minor`).
-- [ ] Upload the ponytail band to the hosted plugin: `hooks/band/*.ts(x)` and a
+- [x] Release and deploy the mod + userConfig support.
+- [x] Upload the ponytail band to the hosted plugin: `hooks/band/*.ts(x)` and a
       `hooks/hooks.json` with `"modules": ["./band/register.tsx"]`.
-- [ ] Set ponytail's `userConfig` (ledger, webhookUrl, webhookToken, sendNames),
+- [x] Set ponytail's `userConfig` (ledger, webhookUrl, webhookToken, sendNames),
       license `MIT`, homepage and author URL `https://github.com/DietrichGebert/ponytail`.
-- [ ] Admin approves the ponytail hooks on the plugin page ("hooks" tab).
+- [x] Admin approves the ponytail hooks on the plugin page ("hooks" tab).
+- [ ] Release and deploy `types` support, then set ponytail's types to
+      `./hooks/band/types.d.ts` (`claude plugin validate` fails without it:
+      "ponytail.band is not declared").
 - [ ] Run the Playwright e2e tests (`e2e/`) against the new plugin edit form.
 
 ## Plugin parts the server cannot host yet
@@ -26,8 +29,8 @@ plugins as they are. Spec: https://code.claude.com/docs/en/plugins-reference
 - [ ] Channels (manifest `channels`).
 - [ ] Plugin dependencies (manifest `dependencies`) and the Claude Code version
       range (manifest `engines`).
-- [ ] Mod type declarations (manifest `types`, default `types/index.d.ts`).
-      Only used for type checking, so this is low priority.
+- [x] Mod type declarations (manifest `types`), as a hook file under `hooks/`.
+      The default `types/index.d.ts` (outside `hooks/`) is not supported.
 - [ ] Extra skill folders (manifest `skills`). Only `skills/` is used now.
 - [ ] Binary hook files. Hook files must be text so that an admin can read them.
 

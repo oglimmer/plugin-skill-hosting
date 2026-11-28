@@ -141,16 +141,19 @@ type Plugin struct {
 	Keywords    []string `json:"keywords"`
 	// UserConfig is the manifest's userConfig object (normalized JSON, "{}"
 	// when the plugin has no options). See plugin_manifest.go.
-	UserConfig    json.RawMessage `json:"userConfig"`
-	CreatedAt     time.Time       `json:"createdAt"`
-	UpdatedAt     time.Time       `json:"updatedAt"`
-	DeletedAt     *time.Time      `json:"deletedAt,omitempty"`
-	DeletedBy     *string         `json:"deletedBy,omitempty"`
-	DeletedByName *string         `json:"deletedByName,omitempty"`
-	Skills        []Skill         `json:"skills,omitempty"`
-	Agents        []Agent         `json:"agents,omitempty"`
-	MCPServers    []MCPServer     `json:"mcpServers,omitempty"`
-	Hooks         *HooksSummary   `json:"hooks,omitempty"`
+	UserConfig json.RawMessage `json:"userConfig"`
+	// TypesPath is the manifest's "types": a mod's .d.ts declarations, a
+	// hook file ("./hooks/..."). '' when unset.
+	TypesPath     string        `json:"types"`
+	CreatedAt     time.Time     `json:"createdAt"`
+	UpdatedAt     time.Time     `json:"updatedAt"`
+	DeletedAt     *time.Time    `json:"deletedAt,omitempty"`
+	DeletedBy     *string       `json:"deletedBy,omitempty"`
+	DeletedByName *string       `json:"deletedByName,omitempty"`
+	Skills        []Skill       `json:"skills,omitempty"`
+	Agents        []Agent       `json:"agents,omitempty"`
+	MCPServers    []MCPServer   `json:"mcpServers,omitempty"`
+	Hooks         *HooksSummary `json:"hooks,omitempty"`
 }
 
 type Skill struct {

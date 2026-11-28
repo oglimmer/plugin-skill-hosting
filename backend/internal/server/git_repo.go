@@ -46,6 +46,7 @@ type pluginManifest struct {
 	Keywords    []string           `json:"keywords,omitempty"`
 	Repository  string             `json:"repository,omitempty"`
 	UserConfig  json.RawMessage    `json:"userConfig,omitempty"`
+	Types       string             `json:"types,omitempty"`
 }
 
 func (a *App) repoPath(name string) string {
@@ -383,7 +384,14 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 	if err := os.MkdirAll(manifestDir, 0o755); err != nil {
 		return err
 	}
+	// Only approved hook text is rendered (see hooks.go). Loaded before the
+	// manifest, which names a types file only once that file is published.
+	hookFiles, err := queryHookFiles(ctx, a.DB, p.ID)
+	if err != nil {
+		return err
+	}
 	manifest := pluginManifest{
+		Types:       publishedTypesPath(p.TypesPath, hookFiles),
 		Schema:      PluginManifestSchemaURL,
 		Name:        p.Name,
 		DisplayName: p.DisplayName,
@@ -464,11 +472,6 @@ func (a *App) renderPluginInto(ctx context.Context, p *Plugin, targetDir, prevDi
 		return err
 	}
 
-	// Only approved hook text is rendered (see hooks.go).
-	hookFiles, err := queryHookFiles(ctx, a.DB, p.ID)
-	if err != nil {
-		return err
-	}
 	if err := writeHooksToWorkTree(targetDir, hookFiles); err != nil {
 		return err
 	}

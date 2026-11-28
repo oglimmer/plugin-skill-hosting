@@ -23,6 +23,7 @@ type mcpUpdatePluginIn struct {
 	Homepage    *string   `json:"homepage,omitempty" jsonschema:"plugin homepage, an absolute http(s) URL"`
 	License     *string   `json:"license,omitempty" jsonschema:"SPDX license id, e.g. MIT"`
 	Keywords    *[]string `json:"keywords,omitempty" jsonschema:"search keywords (replaces the list)"`
+	Types       *string   `json:"types,omitempty" jsonschema:"a mod's type declarations file, a hook file like ./hooks/band/types.d.ts (declares its $.state); empty clears it. plugin.json names it only once that hook file is published"`
 	UserConfig  *string   `json:"userConfig,omitempty" jsonschema:"the whole userConfig object as JSON text (replaces it; \"{}\" removes every option). Each option: {\"type\": \"string|number|boolean|directory|file\", \"title\": \"...\", \"description\": \"...\", optional required, default, options (string choices), multiple, sensitive, min, max}. Hooks read a value as $CLAUDE_PLUGIN_OPTION_<KEY>, mod modules get it in their options, MCP servers/skills/agents use ${user_config.KEY}. A sensitive option cannot have a default."`
 }
 
@@ -30,7 +31,7 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:  "update_plugin",
 		Title: "Update plugin",
-		Description: "Change a plugin's metadata in .claude-plugin/plugin.json: description, display name, author (name, email, url), homepage, license, keywords and userConfig (the settings Claude Code asks the user for when they enable the plugin). " +
+		Description: "Change a plugin's metadata in .claude-plugin/plugin.json: description, display name, author (name, email, url), homepage, license, keywords, types (a mod's .d.ts) and userConfig (the settings Claude Code asks the user for when they enable the plugin). " +
 			"Only the plugin owner or an admin. Fields left out keep their value. Bumps the version when plugin.json changes (minor for a userConfig change, else patch) and rewrites the git repo.",
 	}, instrumentMCP("update_plugin", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdatePluginIn) (*mcp.CallToolResult, mcpStatusOut, error) {
 		var zero mcpStatusOut
@@ -55,6 +56,7 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 			License:     p.License,
 			Keywords:    p.Keywords,
 			UserConfig:  string(p.UserConfig),
+			TypesPath:   p.TypesPath,
 		}
 		set := func(dst *string, v *string) {
 			if v != nil {
@@ -69,6 +71,7 @@ func (a *App) addToolUpdatePlugin(s *mcp.Server) {
 		set(&m.Homepage, in.Homepage)
 		set(&m.License, in.License)
 		set(&m.UserConfig, in.UserConfig)
+		set(&m.TypesPath, in.Types)
 		if in.Keywords != nil {
 			m.Keywords = *in.Keywords
 		}

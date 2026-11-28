@@ -293,6 +293,7 @@ type pluginMeta struct {
 	License     string
 	Keywords    []string
 	UserConfig  string // normalized JSON object
+	TypesPath   string // "./hooks/....d.ts" or ""
 }
 
 // validatePluginMeta trims and checks every field.
@@ -330,7 +331,50 @@ func validatePluginMeta(m *pluginMeta) error {
 		return err
 	}
 	m.UserConfig = uc
+	tp, err := normalizeTypesPath(m.TypesPath)
+	if err != nil {
+		return err
+	}
+	m.TypesPath = tp
 	return nil
+}
+
+// normalizeTypesPath checks the manifest's "types": the .d.ts file that
+// declares a mod's state ($.state) and the nouns it adds to $. Claude Code's
+// validator refuses a mod that writes state its types do not declare. The
+// marketplace only ships hook files, so the file must be one: "./hooks/...".
+func normalizeTypesPath(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", nil
+	}
+	rel, ok := strings.CutPrefix(v, "./"+hooksDir+"/")
+	if !ok {
+		return "", errors.New(`types must be a hook file, e.g. "./hooks/band/types.d.ts"`)
+	}
+	p, err := validateHookFilePath(rel)
+	if err != nil {
+		return "", fmt.Errorf("types: %v", err)
+	}
+	if !strings.HasSuffix(p, ".d.ts") {
+		return "", errors.New(`types must name a .d.ts file`)
+	}
+	return "./" + hooksDir + "/" + p, nil
+}
+
+// publishedTypesPath returns the types path for plugin.json, or "" while that
+// hook file is not published (a manifest naming a missing file is broken).
+func publishedTypesPath(typesPath string, hookFiles []HookFile) string {
+	rel, ok := strings.CutPrefix(typesPath, "./"+hooksDir+"/")
+	if !ok {
+		return ""
+	}
+	for _, f := range hookFiles {
+		if f.Path == rel && f.approved != nil {
+			return typesPath
+		}
+	}
+	return ""
 }
 
 // userConfigRaw returns the stored userConfig for the manifest, or nil when

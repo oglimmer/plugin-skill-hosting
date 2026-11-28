@@ -31,6 +31,7 @@ function makePlugin(name: string, overrides: Partial<Plugin> = {}): Plugin {
     authorUrl: '',
     keywords: [],
     userConfig: {},
+    types: '',
     createdAt: '',
     updatedAt: '',
     ...overrides,

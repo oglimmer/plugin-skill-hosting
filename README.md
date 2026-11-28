@@ -514,7 +514,7 @@ For a plugin `my-tools` with two skills `foo` and `bar`:
 ```
 my-tools/
 ├── .claude-plugin/
-│   └── plugin.json          # name, displayName, description, version, author, homepage, license, keywords, userConfig
+│   └── plugin.json          # name, displayName, description, version, author, homepage, license, keywords, userConfig, types
 ├── skills/
 │   ├── foo/
 │   │   └── SKILL.md         # frontmatter (name, description) + body
@@ -622,6 +622,7 @@ A hook runs a command on the machine of every user who installs the plugin, so h
 - **One reviewed bundle.** An admin approves all hook files together on the plugin page ("hooks" tab), which shows the diff of every pending file. The approve call names the `digest` of the state the admin saw, so a file changed after the review is never approved unseen (`409`). There is deliberately no MCP tool for approving.
 - **Withdraw.** An admin can take every hook file out of git at once (`POST .../hooks/withdraw`), for example when a hook turns out to be harmful. The files stay saved as pending.
 - **Text only.** An admin has to be able to read what they approve: UTF-8 text, max 512 KB per file, 2 MB and 50 files per plugin. A file that starts with `#!` is published with mode `0755`. `hooks.json` is checked for the hook config shape (event → matcher groups → hooks of type `command`, `prompt`, `agent`, `http` or `mcp_tool`; `http` needs an https URL, `mcp_tool` a `server` and a `tool`).
+- **Mod types.** A mod declares its `$.state` in a `.d.ts` file, named by `types` in `plugin.json`; Claude Code's validator refuses a mod whose state is not declared. Ship the file as a hook file and set the plugin's "mod types" (edit form, `"types"` in `PUT /api/plugins/{name}`, or `update_plugin`) to its path, e.g. `./hooks/band/types.d.ts`. `plugin.json` names it only once that hook file is published.
 - **Mods.** `hooks.json` may name a module: `{"hooks": {...}, "modules": ["./band/register.tsx"]}` (one path, relative to `hooks.json`; `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts` or `.tsx`). That makes the plugin a [mod](https://code.claude.com/docs/en/plugins/mods/overview): Claude Code loads the module and the files it imports into every session and passes it the plugin's `userConfig` values. The module and its imports are hook files, so they go through the same review and scan. Approve is refused while the module named in `hooks.json` is not one of the hook files.
 - Pending hooks are listed in the "Waiting to publish" section of the admin audit page, and when SMTP and `AUDIT_ALERT_EMAILS` are configured the alert recipients get an email when a plugin's hooks turn pending (once per review, not per file).
 

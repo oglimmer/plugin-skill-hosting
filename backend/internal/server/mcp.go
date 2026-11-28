@@ -76,6 +76,7 @@ type mcpPluginDetail struct {
 	License     string            `json:"license"`
 	Homepage    string            `json:"homepage"`
 	Keywords    []string          `json:"keywords"`
+	Types       string            `json:"types,omitempty" jsonschema:"the mod's type declarations file (plugin.json types)"`
 	UserConfig  any               `json:"userConfig,omitempty" jsonschema:"the plugin's userConfig options (settings Claude Code asks for when the plugin is enabled), keyed by option name"`
 	Skills      []mcpSkillSummary `json:"skills"`
 	Agents      []mcpAgentSummary `json:"agents"`
@@ -315,6 +316,7 @@ func (a *App) addToolGetPlugin(s *mcp.Server) {
 			License:     p.License,
 			Homepage:    p.Homepage,
 			Keywords:    p.Keywords,
+			Types:       p.TypesPath,
 			UserConfig:  userConfigAny(p.UserConfig),
 			Skills:      make([]mcpSkillSummary, 0, len(skills)),
 			Agents:      []mcpAgentSummary{},
