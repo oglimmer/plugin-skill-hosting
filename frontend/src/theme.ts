@@ -7,7 +7,7 @@
 // before any auth round-trip. For signed-in users the auth store reconciles
 // this with the server-side preference (which wins across devices).
 //
-// NOTE: index.html contains a tiny inline pre-boot copy of this logic to avoid
+// NOTE: public/theme-boot.js contains a tiny pre-boot copy of this logic to avoid
 // a flash-of-wrong-theme before the bundle loads. If THEME_IDS changes here,
 // update the list in index.html too.
 
