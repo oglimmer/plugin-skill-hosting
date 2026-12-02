@@ -81,12 +81,15 @@ const authedOrigin = computed(() => {
 })
 
 const marketplaceUrl = computed(() => `${authedOrigin.value}/marketplace.json`)
-const marketplaceCmd = computed(() => `/plugin marketplace add ${marketplaceUrl.value}`)
+// Project scope writes to the repo's .claude/settings.json / .mcp.json instead of ~/.claude.
+const projectScope = ref(false)
+const scope = computed(() => (projectScope.value ? 'project' : 'user'))
+const marketplaceCmd = computed(() => `claude plugin marketplace add ${marketplaceUrl.value} --scope ${scope.value}`)
 
 const mcpUrl = computed(() => `${window.location.origin}/mcp`)
 const mcpServerName = computed(() => auth.marketplaceName || 'skill-host')
 const mcpAddCmd = computed(() =>
-  `claude mcp add --transport http ${mcpServerName.value} ${mcpUrl.value} -H "Authorization: Bearer ${apiToken.value}"`
+  `claude mcp add --transport http --scope ${scope.value} ${mcpServerName.value} ${mcpUrl.value} -H "Authorization: Bearer ${apiToken.value}"`
 )
 const mcpJsonConfig = computed(() => JSON.stringify({
   mcpServers: {
@@ -436,6 +439,10 @@ onMounted(load)
         <p class="pl-block__body">
           the command below contains your personal API token. keep it secret.
         </p>
+        <label class="pl-scope"><input v-model="projectScope" type="checkbox" /> project scope (shared with the repo, not just you)</label>
+        <p v-if="projectScope" class="pl-block__body">
+          project scope writes your token into a file in the repo. do not commit it.
+        </p>
         <div class="pl-code">
           <pre>{{ marketplaceCmd }}</pre>
         </div>
@@ -512,6 +519,10 @@ onMounted(load)
         </div>
 
         <p class="pl-block__sub">claude code · one-line install</p>
+        <label class="pl-scope"><input v-model="projectScope" type="checkbox" /> project scope (shared with the repo, not just you)</label>
+        <p v-if="projectScope" class="pl-block__body">
+          project scope writes your token into a file in the repo. do not commit it.
+        </p>
         <div class="pl-code">
           <pre>{{ mcpAddCmd }}</pre>
         </div>
@@ -1076,6 +1087,13 @@ onMounted(load)
   font-size: 11.5px;
 }
 .pl-block__body--inset { margin: 10px 0 12px; }
+.pl-scope {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  font-size: 12px;
+}
 .pl-block__sub {
   margin: 16px 0 6px;
   font-family: var(--mono);
