@@ -432,16 +432,17 @@ onMounted(load)
         <button type="button" class="pl-btn" @click="expertMode = false">← team setup</button>
       </div>
 
+      <label class="pl-scope"><input v-model="projectScope" type="checkbox" /> project scope for both commands below (shared with the repo, not just you)</label>
+      <p class="pl-block__body" :style="{ visibility: projectScope ? 'visible' : 'hidden' }">
+        project scope writes your token into a file in the repo. do not commit it.
+      </p>
+
       <div class="pl-block">
         <header class="pl-block__head">
           <span class="pl-block__title">marketplace install</span>
         </header>
         <p class="pl-block__body">
           the command below contains your personal API token. keep it secret.
-        </p>
-        <label class="pl-scope"><input v-model="projectScope" type="checkbox" /> project scope (shared with the repo, not just you)</label>
-        <p v-if="projectScope" class="pl-block__body">
-          project scope writes your token into a file in the repo. do not commit it.
         </p>
         <div class="pl-code">
           <pre>{{ marketplaceCmd }}</pre>
@@ -515,14 +516,11 @@ onMounted(load)
           <code>list_skill_files</code>
           <code>get_skill_file</code>
           <code>upsert_skill_file</code>
+          <code>patch_skill_file</code>
           <code>delete_skill_file</code>
         </div>
 
         <p class="pl-block__sub">claude code · one-line install</p>
-        <label class="pl-scope"><input v-model="projectScope" type="checkbox" /> project scope (shared with the repo, not just you)</label>
-        <p v-if="projectScope" class="pl-block__body">
-          project scope writes your token into a file in the repo. do not commit it.
-        </p>
         <div class="pl-code">
           <pre>{{ mcpAddCmd }}</pre>
         </div>
@@ -1088,11 +1086,23 @@ onMounted(load)
 }
 .pl-block__body--inset { margin: 10px 0 12px; }
 .pl-scope {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   margin: 8px 0;
-  font-size: 12px;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  cursor: pointer;
+  user-select: none;
+}
+.pl-scope:hover { color: var(--text); }
+.pl-scope input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
 }
 .pl-block__sub {
   margin: 16px 0 6px;
