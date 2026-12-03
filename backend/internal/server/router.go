@@ -92,6 +92,10 @@ func NewRouter(app *App) http.Handler {
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/version", app.handleVersion)
+		// One-time skill file upload links (MCP create_skill_upload_url). The
+		// link is the credential; the IP cap limits guessing.
+		r.With(httprate.LimitByIP(30, time.Minute)).
+			Post("/uploads/skill-files/{token}", app.handleSkillFileUpload)
 		r.Get("/auth/config", app.handleAuthConfig)
 
 		// Sign-in endpoints (OIDC redirect/callback in production; the dev-only

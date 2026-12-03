@@ -518,6 +518,8 @@ onMounted(load)
           <code>upsert_skill_file</code>
           <code>patch_skill_file</code>
           <code>delete_skill_file</code>
+          <code>write_skill_files</code>
+          <code>create_skill_upload_url</code>
         </div>
 
         <p class="pl-block__sub">claude code · one-line install</p>

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -31,7 +30,9 @@ func (a *App) mcpHandler() http.Handler {
 			Title:   "Plugin & Skill Hosting",
 			Version: "0.1.0",
 		},
-		nil,
+		&mcp.ServerOptions{Instructions: "To change several skill files as one plugin version, use write_skill_files. " +
+			"For files too large to send in a tool call, call create_skill_upload_url, upload the local files with curl, " +
+			"then publish them with write_skill_files and the uploadId."},
 	)
 	a.registerMCPTools(server)
 	// Stateless: no session map kept across requests. All tools here are
@@ -313,6 +314,8 @@ func (a *App) registerMCPTools(s *mcp.Server) {
 	a.addToolUpsertSkillFile(s)
 	a.addToolPatchSkillFile(s)
 	a.addToolDeleteSkillFile(s)
+	a.addToolWriteSkillFiles(s)
+	a.addToolCreateSkillUploadURL(s)
 	a.addToolGetAgent(s)
 	a.addToolCreateAgent(s)
 	a.addToolUpdateAgent(s)
@@ -698,7 +701,7 @@ func (a *App) addToolUpsertSkillFile(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "upsert_skill_file",
 		Title:       "Create or update skill file",
-		Description: "Write a supporting file. Files may live at the skill root (bare filename, e.g. config.json) or under a folder; conventional folders are scripts/, references/, and assets/, but arbitrary folder names are also accepted. SKILL.md is reserved. Bumps the plugin patch version and rewrites the git repo. To change part of a large text file, use patch_skill_file instead.",
+		Description: "Write a supporting file. Files may live at the skill root (bare filename, e.g. config.json) or under a folder; conventional folders are scripts/, references/, and assets/, but arbitrary folder names are also accepted. SKILL.md is reserved. Bumps the plugin patch version and rewrites the git repo. To change part of a large text file, use patch_skill_file; to change several files as one version, write_skill_files; for files too large for a tool call, create_skill_upload_url.",
 	}, instrumentMCP("upsert_skill_file", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpsertSkillFileIn) (*mcp.CallToolResult, mcpStatusOut, error) {
 		var zero mcpStatusOut
 		user := userFromCtx(ctx)
@@ -724,9 +727,9 @@ func (a *App) addToolUpsertSkillFile(s *mcp.Server) {
 		if err != nil {
 			return nil, zero, err
 		}
-		return a.mcpWriteSkillFile(ctx, user, p, sk, pth, "upsert", func(context.Context, *sql.Tx) ([]byte, bool, error) {
+		return a.mcpWriteSkillFilesResult(ctx, user, p, sk, []skillFileOp{{Path: pth, Action: "upsert", Content: func(context.Context, *sql.Tx) ([]byte, bool, error) {
 			return data, isBinary, nil
-		})
+		}}}, "wrote "+pth, "file written")
 	}))
 }
 
@@ -756,26 +759,7 @@ func (a *App) addToolPatchSkillFile(s *mcp.Server) {
 		if len(in.Edits) == 0 {
 			return nil, zero, errors.New("edits is empty")
 		}
-		return a.mcpWriteSkillFile(ctx, user, p, sk, pth, "patch", func(ctx context.Context, tx *sql.Tx) ([]byte, bool, error) {
-			// Read under the skill row lock, so no other write lands between this read and the write.
-			var text sql.NullString
-			var isBinary bool
-			err := tx.QueryRowContext(ctx, `SELECT content_text, is_binary FROM skill_files WHERE skill_id = $1 AND path = $2`, sk.ID, pth).Scan(&text, &isBinary)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, false, fmt.Errorf("file %q not found; create it with upsert_skill_file", pth)
-			}
-			if err != nil {
-				return nil, false, fmt.Errorf("db error: %w", err)
-			}
-			if isBinary {
-				return nil, false, fmt.Errorf("file %q is binary; patch works on text files only", pth)
-			}
-			out, err := applyTextEdits(text.String, in.Edits)
-			if err != nil {
-				return nil, false, err
-			}
-			return []byte(out), false, nil
-		})
+		return a.mcpWriteSkillFilesResult(ctx, user, p, sk, []skillFileOp{{Path: pth, Action: "patch", Content: patchSkillFileContent(sk.ID, pth, in.Edits)}}, "wrote "+pth, "file written")
 	}))
 }
 
@@ -795,94 +779,6 @@ func applyTextEdits(s string, edits []mcpTextEdit) (string, error) {
 		}
 	}
 	return s, nil
-}
-
-// mcpWriteSkillFile writes one supporting file and publishes the plugin.
-// content runs inside the transaction after the skill row is locked.
-func (a *App) mcpWriteSkillFile(ctx context.Context, user *User, p *Plugin, sk *Skill, pth, action string,
-	content func(context.Context, *sql.Tx) ([]byte, bool, error)) (*mcp.CallToolResult, mcpStatusOut, error) {
-	var zero mcpStatusOut
-
-	tx, err := a.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, zero, fmt.Errorf("db error: %w", err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-
-	existingPaths, err := lockSkillFilePaths(ctx, tx, sk.ID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, zero, fmt.Errorf("skill %q not found", sk.Name)
-	}
-	if err != nil {
-		return nil, zero, fmt.Errorf("db error: %w", err)
-	}
-	if c := findSkillPathClash(existingPaths, pth); c != nil {
-		return nil, zero, errors.New(c.errorWithExisting())
-	}
-
-	data, isBinary, err := content(ctx, tx)
-	if err != nil {
-		return nil, zero, err
-	}
-	if len(data) > maxSkillFileBytes {
-		return nil, zero, fmt.Errorf("file exceeds %d byte limit", maxSkillFileBytes)
-	}
-	priorTotal, priorCount, err := a.skillTotalBytes(ctx, sk.ID, pth)
-	if err != nil {
-		return nil, zero, fmt.Errorf("db error: %w", err)
-	}
-	if priorTotal+len(data) > maxSkillTotalBytes {
-		return nil, zero, fmt.Errorf("skill total would exceed %d bytes", maxSkillTotalBytes)
-	}
-	if !slices.Contains(existingPaths, pth) && priorCount+1 > maxSkillFileCount {
-		return nil, zero, fmt.Errorf("skill exceeds file count limit (%d)", maxSkillFileCount)
-	}
-
-	var contentText sql.NullString
-	var contentBlob []byte
-	if isBinary {
-		contentBlob = data
-	} else {
-		contentText = sql.NullString{String: string(data), Valid: true}
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO skill_files (skill_id, path, content_text, content_blob, is_binary, size_bytes)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (skill_id, path) DO UPDATE SET
-			content_text = EXCLUDED.content_text,
-			content_blob = EXCLUDED.content_blob,
-			is_binary = EXCLUDED.is_binary,
-			size_bytes = EXCLUDED.size_bytes,
-			updated_at = now()
-	`, sk.ID, pth, contentText, contentBlob, isBinary, len(data)); err != nil {
-		return nil, zero, fmt.Errorf("db error: %w", err)
-	}
-	if err := a.recordSkillVersion(ctx, tx, sk.ID, "update", sk.Name, sk.Description, sk.Body, sk.ExtraFrontmatter, user.ID); err != nil {
-		return nil, zero, fmt.Errorf("db error: %w", err)
-	}
-	if err := a.bumpAndPersistPluginVersion(ctx, tx, p, semver.BumpPatch); err != nil {
-		return nil, zero, fmt.Errorf("db error: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, zero, fmt.Errorf("db error: %w", err)
-	}
-	committed = true
-
-	if err := a.materializePluginDetached(p); err != nil {
-		return nil, zero, fmt.Errorf("git materialize: %w", err)
-	}
-	metrics.SkillFileMutationsTotal.WithLabelValues(action, "success").Inc()
-	a.auditSkillOnChange(sk.ID)
-	return okResult(
-		fmt.Sprintf("wrote %s to %s/%s (plugin now v%s)%s", pth, p.Name, sk.Name, p.Version, a.publishNote()),
-		mcpStatusOut{OK: true, Version: p.Version, Message: "file written"},
-	)
 }
 
 func (a *App) addToolDeleteSkillFile(s *mcp.Server) {
@@ -909,44 +805,6 @@ func (a *App) addToolDeleteSkillFile(s *mcp.Server) {
 			return nil, zero, err
 		}
 
-		tx, err := a.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, zero, fmt.Errorf("db error: %w", err)
-		}
-		committed := false
-		defer func() {
-			if !committed {
-				_ = tx.Rollback()
-			}
-		}()
-
-		res, err := tx.ExecContext(ctx,
-			`DELETE FROM skill_files WHERE skill_id = $1 AND path = $2`, sk.ID, pth)
-		if err != nil {
-			return nil, zero, fmt.Errorf("db error: %w", err)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil, zero, fmt.Errorf("file %q not found", pth)
-		}
-		if err := a.recordSkillVersion(ctx, tx, sk.ID, "update", sk.Name, sk.Description, sk.Body, sk.ExtraFrontmatter, user.ID); err != nil {
-			return nil, zero, fmt.Errorf("db error: %w", err)
-		}
-		if err := a.bumpAndPersistPluginVersion(ctx, tx, p, semver.BumpPatch); err != nil {
-			return nil, zero, fmt.Errorf("db error: %w", err)
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, zero, fmt.Errorf("db error: %w", err)
-		}
-		committed = true
-
-		if err := a.materializePluginDetached(p); err != nil {
-			return nil, zero, fmt.Errorf("git materialize: %w", err)
-		}
-		metrics.SkillFileMutationsTotal.WithLabelValues("delete", "success").Inc()
-		a.auditSkillOnChange(sk.ID)
-		return okResult(
-			fmt.Sprintf("deleted %s from %s/%s (plugin now v%s)%s", pth, p.Name, sk.Name, p.Version, a.publishNote()),
-			mcpStatusOut{OK: true, Version: p.Version, Message: "file deleted"},
-		)
+		return a.mcpWriteSkillFilesResult(ctx, user, p, sk, []skillFileOp{{Path: pth, Action: "delete", Delete: true}}, "deleted "+pth, "file deleted")
 	}))
 }
