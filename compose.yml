@@ -48,6 +48,9 @@ services:
       AUDIT_INTERVAL: ${AUDIT_INTERVAL:-24h}
       AUDIT_ALERT_THRESHOLD: ${AUDIT_ALERT_THRESHOLD:-70}
       AUDIT_ALERT_EMAILS: ${AUDIT_ALERT_EMAILS:-}
+      # Publish gate: hold changed skills and agents until their check passes.
+      # Needs ANTHROPIC_API_KEY. The e2e audit-gate test runs only with this on.
+      AUDIT_ON_CHANGE: ${AUDIT_ON_CHANGE:-false}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USERNAME: ${SMTP_USERNAME:-}

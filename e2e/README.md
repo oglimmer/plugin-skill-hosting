@@ -11,6 +11,13 @@ API, and the database together.
   logout→login round-trip, wrong-password rejection.
 - `tests/plugin-crud.spec.ts` — create a plugin, see it on its detail page and in
   the marketplace list, soft-delete it, confirm it leaves the active list.
+- `tests/publish-review.spec.ts` — a plain user's hooks, MCP server, agent and
+  settings wait for an admin; the admin approves in the UI; each step is checked
+  in a real `git clone`; withdraw, delete and restore. Its audit-gate test runs
+  only with the gate on:
+  `AUDIT_ON_CHANGE=true ANTHROPIC_API_KEY=sk-fake npx playwright test publish-review`.
+  A failing key is what this test wants (the skill is held). Run only this file:
+  with a fake key the skill-authoring validate test fails.
 
 ## Running locally
 
