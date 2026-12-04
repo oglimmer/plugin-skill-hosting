@@ -123,6 +123,9 @@ type User struct {
 	// stamped into issued JWTs as the "ver" claim and compared on each request;
 	// it never leaves the backend, hence json:"-".
 	TokenVersion int `json:"-"`
+	// ViaAPIToken is set when this request signed in with the permanent API
+	// token. On /api that token has plain-user rights only (see authMiddleware).
+	ViaAPIToken bool `json:"-"`
 }
 
 type Plugin struct {

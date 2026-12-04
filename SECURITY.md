@@ -37,19 +37,23 @@ with a refresh token can get a new access token after the revoke.
 | Endpoint | Session token | API token | OAuth access token |
 |---|---|---|---|
 | UI (token kept in browser `localStorage`) | yes | no | no |
-| `/api/*` | yes (Bearer) | yes (Bearer or Basic) | **refused** |
+| `/api/*` | yes (Bearer) | yes (Bearer or Basic), **plain-user rights only** | **refused** |
 | `/mcp` | yes | yes | yes |
 | `/git`, `/marketplace.json` | yes | yes (Basic: password = token) | **refused** |
 
 - Bearer: `Authorization: Bearer <token>`.
 - Basic: any username, the token as password.
 - The OAuth access token is refused outside `/mcp` before any DB lookup.
+- On `/api` the API token never has admin rights, also for an admin. It is
+  also refused for token regenerate and "sign out everywhere". See "Why the
+  API token has no admin rights" below.
 - `/mcp` answers 401 with a `Bearer` challenge (OAuth discovery). `/git` and
   `/marketplace.json` answer 401 with a `Basic` challenge.
 
 ## What each channel can do
 
-✅ = yes. ❌ = no. 🔒 = admin only.
+✅ = yes. ❌ = no. 🔒 = admin only. 🔑 = API column: session token only, the
+API token gets 403.
 
 | Action | UI | API | MCP |
 |---|---|---|---|
@@ -67,18 +71,33 @@ with a refresh token can get a new access token after the revoke.
 | Create, change or delete an MCP server | ✅ | ✅ | ✅ |
 | Read hooks, write or delete hook files | ✅ | ✅ | ✅ |
 | Hook history and restore | ✅ | ✅ | ❌ |
-| 🔒 Approve MCP servers or hooks, withdraw hooks | ✅ | ✅ | ❌ (on purpose) |
-| 🔒 Lock a skill or agent, approve one past the audit | ✅ | ✅ | ❌ |
-| 🔒 Run audits, see audit results | ✅ | ✅ | ❌ |
-| 🔒 Manage users (approve, reject, promote, delete) | ✅ | ✅ | ❌ |
-| 🔒 External git: status, reconcile | ✅ | ✅ | ❌ |
-| 🔒 External git: sync-out | ❌ | ✅ | ❌ |
+| 🔒 Approve MCP servers or hooks, withdraw hooks | ✅ | ✅ 🔑 | ❌ (on purpose) |
+| 🔒 Lock a skill or agent, approve one past the audit | ✅ | ✅ 🔑 | ❌ |
+| 🔒 Run audits, see audit results | ✅ | ✅ 🔑 | ❌ |
+| 🔒 Manage users (approve, reject, promote, delete) | ✅ | ✅ 🔑 | ❌ |
+| 🔒 External git: status, reconcile | ✅ | ✅ 🔑 | ❌ |
+| 🔒 External git: sync-out | ❌ | ✅ 🔑 | ❌ |
 | Validate a skill, get a fix for a finding | ✅ | ✅ | ❌ |
-| Own API token, sign out everywhere, theme | ✅ | ✅ | ❌ |
+| Own API token, sign out everywhere | ✅ | ✅ 🔑 | ❌ |
+| Theme | ✅ | ✅ | ❌ |
 | Get the marketplace install command | ✅ | – | ✅ `get_marketplace_url`, prompt `setup_marketplace` |
 
 Approvals that publish to every installer (MCP servers, hooks) are REST-only on
 purpose: a human admin act, never an MCP tool.
+
+An admin's MCP server write is published at once only with the session token.
+With the API token or over MCP it is saved as pending and waits for an approve.
+
+## Why the API token has no admin rights
+
+The API token leaves the browser. It is in every marketplace URL, in the
+client's saved marketplace config, and the MCP tool `get_marketplace_url`
+returns it to the calling Claude. A Claude that follows injected instructions
+could then call `/api` with it. So on `/api` the server treats the API token as
+a plain user (`authMiddleware` clears the admin flag), and refuses it for token
+regenerate and "sign out everywhere" (`requireSessionMiddleware`). Admin acts
+need the browser session. On `/mcp` the token keeps the user's rights, but MCP
+has no admin tools.
 
 ## OAuth 2.1 for MCP clients
 

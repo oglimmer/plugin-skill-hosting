@@ -265,10 +265,10 @@ Without a stored credential, `/plugin marketplace add` fails, and background aut
 
 ### One-shot bootstrap
 
-When you enable the feature on an already-populated marketplace, `POST /api/external-git/sync-out` re-materializes every active plugin in the DB, which pushes each one's `plugins/<name>/` subtree to the external repo. Use it once to seed the remote. Idempotent. Returns `{ "syncedPlugins": [...], "errors": {...} }`. Requires an admin Bearer token.
+When you enable the feature on an already-populated marketplace, `POST /api/external-git/sync-out` re-materializes every active plugin in the DB, which pushes each one's `plugins/<name>/` subtree to the external repo. Use it once to seed the remote. Idempotent. Returns `{ "syncedPlugins": [...], "errors": {...} }`. Requires an admin's session token: the API token never has admin rights (see `SECURITY.md`). Copy it from the browser after you sign in: dev tools, `localStorage.token`.
 
 ```bash
-TOKEN=<an admin's API token>
+TOKEN=<an admin's session token>
 curl -X POST -H "Authorization: Bearer $TOKEN" https://<your-host>/api/external-git/sync-out | jq
 ```
 

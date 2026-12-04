@@ -151,6 +151,7 @@ func (a *App) resolveToken(ctx context.Context, tok string, allowMCPScope bool) 
 	if err != nil {
 		return nil, "", err
 	}
+	u.ViaAPIToken = true
 	return u, "", nil
 }
 
@@ -168,8 +169,26 @@ func (a *App) authMiddleware(next http.Handler) http.Handler {
 			writeErr(w, http.StatusUnauthorized, errMsg)
 			return
 		}
+		// The API token leaves the browser: it sits in marketplace URLs and the
+		// MCP tool get_marketplace_url returns it. So on /api it never carries
+		// admin rights: approvals, locks and user admin need a browser session.
+		if u.ViaAPIToken {
+			u.IsAdmin = false
+		}
 		ctx := context.WithValue(r.Context(), ctxUserKey, u)
 		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// requireSessionMiddleware refuses the API token: token regenerate and
+// "sign out everywhere" would let a leaked API token lock the owner out.
+func (a *App) requireSessionMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u := currentUser(r); u == nil || u.ViaAPIToken {
+			writeErr(w, http.StatusForbidden, "sign in in the browser for this: the API token is not accepted here")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -203,6 +222,10 @@ func (a *App) requireAdminMiddleware(next http.Handler) http.Handler {
 		u := currentUser(r)
 		if u == nil {
 			writeErr(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+		if u.ViaAPIToken {
+			writeErr(w, http.StatusForbidden, "admin only, and the API token never has admin rights: sign in in the browser")
 			return
 		}
 		if !u.IsAdmin {

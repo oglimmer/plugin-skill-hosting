@@ -130,6 +130,7 @@ func NewRouter(app *App) http.Handler {
 				// infrequent clicks, never hot paths.
 				r.Group(func(r chi.Router) {
 					r.Use(httprate.LimitByIP(20, time.Minute))
+					r.Use(app.requireSessionMiddleware)
 					r.Post("/me/token/regenerate", app.handleRegenerateAPIToken)
 					r.Post("/me/sessions/revoke", app.handleRevokeSessions)
 				})
