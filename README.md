@@ -157,7 +157,7 @@ Tools exposed:
 | `list_skill_files` | read | Paths + sizes of supporting files |
 | `get_skill_file` | read | One file's content; binary returned as base64 |
 | `create_skill` | write | Add a new skill to a plugin |
-| `update_skill` | write | Replace a skill's description and body |
+| `update_skill` | write | Replace a skill's description and body, and optionally its `extraFrontmatter` (e.g. `disable-model-invocation: true`) |
 | `upsert_skill_file` | write | Create or overwrite a supporting file at the skill root or in any folder (conventionally `scripts/`, `references/`, `assets/`); `SKILL.md` is reserved |
 | `delete_skill_file` | write | Remove a supporting file from a skill (kept in version history) |
 | `get_agent` | read | A plugin agent's description, system prompt, model, tools, and further frontmatter |

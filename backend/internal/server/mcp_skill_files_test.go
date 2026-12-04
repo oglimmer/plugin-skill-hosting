@@ -310,3 +310,64 @@ func TestMCPWriteSkillFilesAndUpload_Integration(t *testing.T) {
 		t.Fatalf("link after publish: status = %d", rec.Code)
 	}
 }
+
+// TestMCPSkillExtraFrontmatter_Integration sets disable-model-invocation over
+// MCP and checks that update_skill keeps it when the field is omitted.
+func TestMCPSkillExtraFrontmatter_Integration(t *testing.T) {
+	pool := requireTestDB(t)
+	app := newIntegrationApp(t, pool)
+	owner := seedUser(t, pool, "mcp-fm-owner", false)
+
+	const plugin = "mcp-fm-plugin"
+	rec := httptest.NewRecorder()
+	app.handleCreatePlugin(rec, authedReq(http.MethodPost, "/api/plugins",
+		`{"name":"`+plugin+`","description":"fm"}`, owner))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create plugin status = %d; body=%s", rec.Code, readBody(rec))
+	}
+	cs := connectMCP(t, app, context.WithValue(context.Background(), ctxUserKey, owner))
+	call := func(tool string, args map[string]any) (string, bool) {
+		t.Helper()
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: protocol error: %v", tool, err)
+		}
+		return resultText(t, res), res.IsError
+	}
+	skillMD := func() string {
+		out, err := exec.Command("git", "-C", app.repoPath(plugin), "show", "main:skills/demo/SKILL.md").Output()
+		if err != nil {
+			t.Fatalf("git show: %v", err)
+		}
+		return string(out)
+	}
+
+	if text, isErr := call("create_skill", map[string]any{
+		"plugin": plugin, "name": "demo", "description": "d", "body": "b",
+	}); isErr {
+		t.Fatalf("create_skill: %s", text)
+	}
+	if text, isErr := call("update_skill", map[string]any{
+		"plugin": plugin, "skill": "demo", "description": "d", "body": "b",
+		"extraFrontmatter": "disable-model-invocation: true",
+	}); isErr {
+		t.Fatalf("update_skill: %s", text)
+	}
+	if !strings.Contains(skillMD(), "\ndisable-model-invocation: true\n---") {
+		t.Fatalf("flag not published:\n%s", skillMD())
+	}
+	if text, isErr := call("update_skill", map[string]any{
+		"plugin": plugin, "skill": "demo", "description": "d2", "body": "b2",
+	}); isErr {
+		t.Fatalf("update_skill without field: %s", text)
+	}
+	if !strings.Contains(skillMD(), "disable-model-invocation: true") {
+		t.Errorf("omitted extraFrontmatter must keep the value:\n%s", skillMD())
+	}
+	if text, isErr := call("update_skill", map[string]any{
+		"plugin": plugin, "skill": "demo", "description": "d", "body": "b",
+		"extraFrontmatter": "hooks: {}",
+	}); !isErr {
+		t.Errorf("hooks must be refused: %s", text)
+	}
+}

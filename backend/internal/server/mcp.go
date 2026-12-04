@@ -99,11 +99,14 @@ type mcpSkillFileBrief struct {
 }
 
 type mcpSkillDetail struct {
-	Plugin      string              `json:"plugin"`
-	Name        string              `json:"name"`
-	Description string              `json:"description"`
-	Body        string              `json:"body"`
-	Files       []mcpSkillFileBrief `json:"files"`
+	Plugin      string `json:"plugin"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Body        string `json:"body"`
+	// ExtraFrontmatter is the raw YAML after name and description
+	// (e.g. disable-model-invocation: true).
+	ExtraFrontmatter string              `json:"extraFrontmatter"`
+	Files            []mcpSkillFileBrief `json:"files"`
 	// FileConflicts names files that are not published because another file
 	// of the skill needs their path to be a folder (Skill.FileConflicts).
 	FileConflicts []string `json:"fileConflicts,omitempty"`
@@ -142,17 +145,19 @@ type mcpSkillRefIn struct {
 }
 
 type mcpCreateSkillIn struct {
-	Plugin      string `json:"plugin" jsonschema:"the plugin to add the skill to"`
-	Name        string `json:"name" jsonschema:"skill slug (3-64 chars, lowercase, [a-z0-9-])"`
-	Description string `json:"description" jsonschema:"one-line summary used to decide when to apply this skill"`
-	Body        string `json:"body" jsonschema:"SKILL.md body markdown (no YAML frontmatter)"`
+	Plugin           string `json:"plugin" jsonschema:"the plugin to add the skill to"`
+	Name             string `json:"name" jsonschema:"skill slug (3-64 chars, lowercase, [a-z0-9-])"`
+	Description      string `json:"description" jsonschema:"one-line summary used to decide when to apply this skill"`
+	Body             string `json:"body" jsonschema:"SKILL.md body markdown (no YAML frontmatter)"`
+	ExtraFrontmatter string `json:"extraFrontmatter,omitempty" jsonschema:"optional further SKILL.md frontmatter keys as raw YAML, e.g. 'disable-model-invocation: true' or 'allowed-tools: Read, Grep' (not name, description or hooks)"`
 }
 
 type mcpUpdateSkillIn struct {
-	Plugin      string `json:"plugin"`
-	Skill       string `json:"skill"`
-	Description string `json:"description" jsonschema:"new one-line summary"`
-	Body        string `json:"body" jsonschema:"new SKILL.md body markdown"`
+	Plugin           string  `json:"plugin"`
+	Skill            string  `json:"skill"`
+	Description      string  `json:"description" jsonschema:"new one-line summary"`
+	Body             string  `json:"body" jsonschema:"new SKILL.md body markdown"`
+	ExtraFrontmatter *string `json:"extraFrontmatter,omitempty" jsonschema:"new raw YAML for further SKILL.md frontmatter keys, e.g. 'disable-model-invocation: true'; omit to keep the current value, send an empty string to clear it. It replaces the whole value: merge with the current one from get_skill"`
 }
 
 type mcpSkillFileRefIn struct {
@@ -472,12 +477,13 @@ func (a *App) addToolGetSkill(s *mcp.Server) {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
 		out := mcpSkillDetail{
-			Plugin:        p.Name,
-			Name:          sk.Name,
-			Description:   sk.Description,
-			Body:          sk.Body,
-			Files:         make([]mcpSkillFileBrief, 0, len(files)),
-			FileConflicts: sk.FileConflicts,
+			Plugin:           p.Name,
+			Name:             sk.Name,
+			Description:      sk.Description,
+			Body:             sk.Body,
+			ExtraFrontmatter: sk.ExtraFrontmatter,
+			Files:            make([]mcpSkillFileBrief, 0, len(files)),
+			FileConflicts:    sk.FileConflicts,
 		}
 		for _, f := range files {
 			out.Files = append(out.Files, mcpSkillFileBrief{Path: f.Path, IsBinary: f.IsBinary, SizeBytes: f.SizeBytes})
@@ -505,6 +511,10 @@ func (a *App) addToolCreateSkill(s *mcp.Server) {
 		if err := validateSkillDescription(in.Description); err != nil {
 			return nil, zero, err
 		}
+		extra, err := validateSkillExtraFrontmatter(in.ExtraFrontmatter)
+		if err != nil {
+			return nil, zero, err
+		}
 
 		p, err := a.resolvePlugin(ctx, in.Plugin)
 		if err != nil {
@@ -528,16 +538,16 @@ func (a *App) addToolCreateSkill(s *mcp.Server) {
 		}
 		var id string
 		err = tx.QueryRowContext(ctx, `
-			INSERT INTO skills (plugin_id, name, description, body, created_by, updated_by)
-			VALUES ($1, $2, $3, $4, $5, $5) RETURNING id
-		`, p.ID, name, in.Description, in.Body, user.ID).Scan(&id)
+			INSERT INTO skills (plugin_id, name, description, body, extra_frontmatter, created_by, updated_by)
+			VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id
+		`, p.ID, name, in.Description, in.Body, extra, user.ID).Scan(&id)
 		if err != nil {
 			if isUniqueViolation(err) {
 				return nil, zero, errors.New("skill with that name already exists")
 			}
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
-		if err := a.recordSkillVersion(ctx, tx, id, "create", name, in.Description, in.Body, "", user.ID); err != nil {
+		if err := a.recordSkillVersion(ctx, tx, id, "create", name, in.Description, in.Body, extra, user.ID); err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
 		if err := a.bumpAndPersistPluginVersion(ctx, tx, p, skillAddBumpKind(priorSkillCount)); err != nil {
@@ -564,7 +574,7 @@ func (a *App) addToolUpdateSkill(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "update_skill",
 		Title:       "Update skill",
-		Description: "Replace a skill's description and SKILL.md body. Bumps the plugin version and rewrites the git repo.",
+		Description: "Replace a skill's description and SKILL.md body, and optionally its further frontmatter (extraFrontmatter, e.g. disable-model-invocation: true). Bumps the plugin version and rewrites the git repo.",
 	}, instrumentMCP("update_skill", func(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdateSkillIn) (*mcp.CallToolResult, mcpStatusOut, error) {
 		var zero mcpStatusOut
 		user := userFromCtx(ctx)
@@ -582,6 +592,16 @@ func (a *App) addToolUpdateSkill(s *mcp.Server) {
 		if err != nil {
 			return nil, zero, err
 		}
+		// Same rule as the REST update: omitted keeps, "" clears, and the
+		// kept value is validated too.
+		extra := existing.ExtraFrontmatter
+		if in.ExtraFrontmatter != nil {
+			extra = *in.ExtraFrontmatter
+		}
+		extra, err = validateSkillExtraFrontmatter(extra)
+		if err != nil {
+			return nil, zero, err
+		}
 		tx, err := a.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
@@ -594,12 +614,12 @@ func (a *App) addToolUpdateSkill(s *mcp.Server) {
 		}()
 
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE skills SET description = $1, body = $2, updated_at = now(), updated_by = $3
-			WHERE id = $4
-		`, in.Description, in.Body, user.ID, existing.ID); err != nil {
+			UPDATE skills SET description = $1, body = $2, extra_frontmatter = $3, updated_at = now(), updated_by = $4
+			WHERE id = $5
+		`, in.Description, in.Body, extra, user.ID, existing.ID); err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
-		if err := a.recordSkillVersion(ctx, tx, existing.ID, "update", existing.Name, in.Description, in.Body, existing.ExtraFrontmatter, user.ID); err != nil {
+		if err := a.recordSkillVersion(ctx, tx, existing.ID, "update", existing.Name, in.Description, in.Body, extra, user.ID); err != nil {
 			return nil, zero, fmt.Errorf("db error: %w", err)
 		}
 		if err := a.bumpAndPersistPluginVersion(ctx, tx, p, semver.BumpKindForSizeChange(len(existing.Body), len(in.Body))); err != nil {
